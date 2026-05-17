@@ -1,0 +1,64 @@
+name: vpd_feedgs
+
+lr: 0.0002
+wdecay: 1e-5
+batch_size: 1
+num_steps: 500000
+stage1_ckpt: null
+restore_ckpt: null
+
+dataset:
+  source_id: [0, 1]
+  train_novel_id: [2, 3]
+  val_novel_id: [2, 3]
+  use_hr_img: false
+  use_depth_init: false
+  use_local_data: true
+  inverse_depth_init: 0.3
+  local_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data
+  train_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  val_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  bg_color: [0, 0, 0]
+  znear: 0.01
+  zfar: 100.0
+  trans: [0.0, 0.0, 0.0]
+  scale: 1.0
+  multi_train_roots:
+    - /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  multi_val_roots:
+    - /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  multi_formats:
+    - legacy
+  target_hw: [512, 512]
+  train_boost: 5
+  val_boost: 1
+  min_cam_gap: 1
+  max_cam_gap: 2
+  legacy_novel_ids: [2, 3]
+
+model:
+  rgb_encoder_dims: [32, 48, 96]
+  encoder_dims: [32, 48, 96]
+  decoder_dims: [48, 64, 96]
+  parm_head_dim: 32
+
+pagsplat:
+  da3_checkpoint: depth-anything/DA3-SMALL
+  feat_channels: 256
+  feat_stride: 4
+  feat_layer: 8
+  mlp_hidden: 256
+  scale_max: 0.002
+  mixed_precision: false
+  loss_scale: 0.05
+  loss_chamfer: 0.50
+  chamfer_samples: 5000
+
+record:
+  loss_freq: 50
+  eval_freq: 50
+  save_iter: 10000
+  ckpt_path: null
+  show_path: null
+  logs_path: null
+  file_path: null

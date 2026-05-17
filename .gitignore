@@ -1,0 +1,5 @@
+*__pycache__*
+/experiments
+.agents
+.codex
+src/third_party/gaussian_splatting/
