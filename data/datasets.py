@@ -373,33 +373,33 @@ class PAGLegacyDataset(Dataset):
 
         return img, intr, extr
 
-    def _pick_cam_triple(self, cam_ids: list[int]) -> tuple[int, int, int]:
-        """
-        从可用视角中找满足相邻间隔约束的有序三元组，再随机打乱分配。
-        cam_ids 已排序；约束与 mini 格式一致：相邻间隔在 [min_cam_gap, max_cam_gap] 内。
-        """
-        if len(cam_ids) < 3:
-            raise RuntimeError(f"视角数 {len(cam_ids)} < 3，无法选三视角")
-        min_g = getattr(self.cfg, "min_cam_gap", 1)
-        max_g = getattr(self.cfg, "max_cam_gap", 12)
-        ids = sorted(cam_ids)
-        triples = [
-            (a, b, c)
-            for a in ids for b in ids for c in ids
-            if a < b < c
-            and min_g <= b - a <= max_g
-            and min_g <= c - b <= max_g
-        ]
-        if not triples:
-            # 退化：宽松选3个
-            triples = [
-                (a, b, c)
-                for a in ids for b in ids for c in ids
-                if a < b < c
-            ]
-        a, b, c = random.choice(triples)
-        perm = random.sample([a, b, c], 3)
-        return perm[0], perm[1], perm[2]
+    def _pick_fixed_views(self, cam_ids: list[int]) -> tuple[int, int, int]:
+        """Use the original project convention: fixed stereo source + configured novel."""
+        ids = set(cam_ids)
+        source_ids = list(getattr(self.cfg, "source_id", [0, 1]))
+        if len(source_ids) < 2:
+            raise RuntimeError("dataset.source_id must contain at least two camera ids")
+
+        id_l, id_r = int(source_ids[0]), int(source_ids[1])
+        if id_l not in ids or id_r not in ids:
+            raise RuntimeError(
+                f"configured source_id {source_ids[:2]} not available in cameras {sorted(ids)}"
+            )
+
+        if self.phase == "train":
+            novel_ids = list(getattr(self.cfg, "train_novel_id", []))
+        else:
+            novel_ids = list(getattr(self.cfg, "val_novel_id", []))
+        if not novel_ids:
+            novel_ids = list(getattr(self.cfg, "legacy_novel_ids", [2, 3, 4, 5]))
+        available_novel = [int(cam_id) for cam_id in novel_ids if int(cam_id) in ids]
+        if not available_novel:
+            raise RuntimeError(
+                f"configured novel ids {novel_ids} not available in cameras {sorted(ids)}"
+            )
+
+        id_novel = int(random.choice(available_novel))
+        return id_l, id_r, id_novel
 
     # ── Dataset 接口 ──
 
@@ -411,7 +411,7 @@ class PAGLegacyDataset(Dataset):
         sample_name = self.sample_list[index % len(self.sample_list)]
         cams = self._load_all_cameras(sample_name)
 
-        id_l, id_r, id_novel = self._pick_cam_triple(list(cams.keys()))
+        id_l, id_r, id_novel = self._pick_fixed_views(list(cams.keys()))
 
         img_l, intr_l, extr_l = self._load_one(sample_name, id_l,     cams)
         img_r, intr_r, extr_r = self._load_one(sample_name, id_r,     cams)

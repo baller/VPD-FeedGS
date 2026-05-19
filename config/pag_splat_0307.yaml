@@ -1,0 +1,64 @@
+name: pag_splat_0307
+
+lr: 0.0002
+wdecay: 1e-5
+batch_size: 1
+num_steps: 100000
+stage1_ckpt: null
+restore_ckpt: /data/sifang/GPS_plus/experiments_old/pag_splat_vis_0307(good)/ckpt/iter60000.pth
+
+method:
+  name: pag_splat_0307
+  use_sapd: false
+  use_bgl: false
+  use_wgs: false
+
+dataset:
+  source_id: [0, 1]
+  train_novel_id: [2, 3, 4, 5]
+  val_novel_id: [2, 3]
+  use_hr_img: false
+  use_depth_init: 0.3
+  use_local_data: true
+  local_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data
+  train_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  val_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  bg_color: [0, 0, 0]
+  zfar: 100.0
+  znear: 0.01
+  trans: [0.0, 0.0, 0.0]
+  scale: 1.0
+  inverse_depth_init: 0.3
+
+pagsplat:
+  da3_checkpoint: depth-anything/DA3-LARGE
+  embed_dim: 1024
+  feat_channels: 256
+  feat_stride: 4
+  feat_layer: 8
+  mlp_hidden: 256
+  enc_dims: [128, 256, 512]
+  dec_dims: [128, 256, 512]
+  head_ch: 32
+  scale_max: 0.002
+  mixed_precision: false
+  loss_smooth: 0.001
+  loss_warp: 0.01
+  loss_unc: 0.01
+  loss_scale: 0.05
+  loss_normal: 0.01
+  loss_chamfer: 0.5
+  chamfer_samples: 5000
+  min_opacity: 0.01
+  gru_iters: 3
+  gru_hidden_ch: 64
+
+record:
+  ckpt_path: null
+  show_path: null
+  logs_path: null
+  file_path: null
+  save_iter: 10000
+  loss_freq: 50
+  eval_freq: 500
+

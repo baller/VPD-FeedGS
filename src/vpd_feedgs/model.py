@@ -15,10 +15,19 @@ from typing import Dict
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from vpd_feedgs.feature_extractor import UnetExtractor
 from vpd_feedgs.gs_regressor import GSRegresser
+from saw_splat.bgl import BGLGaussianLifting
+from saw_splat.render import concat_children, pack_parent_gaussians
+from saw_splat.sapd.pipeline import SAPDPipeline
+from saw_splat.wgs import (
+    ConstrainedChildGenerator,
+    SplitHead,
+    dual_domain_split_prior,
+    split_budget_loss,
+    topk_split_mask,
+)
 
 from .prior_extractor import MonoPriorExtractor
 from .scale_align import ScaleAlignmentMLP
@@ -83,6 +92,14 @@ class PAGSplat(nn.Module):
         gs_decoder_dims: list[int] | None = None,
         head_dim: int = 32,
         t12_mode: str = "log_len",
+        sapd_pipeline: SAPDPipeline | None = None,
+        use_bgl: bool = False,
+        bgl_delta_max: float = 0.10,
+        use_wgs: bool = False,
+        wgs_version: str = "deterministic",
+        wgs_split_ratio: float = 0.15,
+        wgs_feature_weight: float = 0.5,
+        wgs_depth_weight: float = 0.5,
     ) -> None:
         super().__init__()
 
@@ -115,6 +132,19 @@ class PAGSplat(nn.Module):
             rgb_dim=3,
             depth_dim=1,
         )
+        self.sapd_pipeline = sapd_pipeline
+        self.bgl_lifting = BGLGaussianLifting(
+            self.gs_parm_regresser,
+            use_bgl=use_bgl,
+            delta_max=bgl_delta_max,
+        )
+        self.use_wgs = bool(use_wgs)
+        self.wgs_version = str(wgs_version)
+        self.wgs_split_ratio = float(wgs_split_ratio)
+        self.wgs_feature_weight = float(wgs_feature_weight)
+        self.wgs_depth_weight = float(wgs_depth_weight)
+        self.wgs_split_head = SplitHead(parent_feat_channels=feat_channels)
+        self.wgs_child_generator = ConstrainedChildGenerator()
 
     def _run_scale_align(
         self,
@@ -164,47 +194,75 @@ class PAGSplat(nn.Module):
 
         f_mono1, f_mono2, d_rel1, d_rel2 = self.prior_extractor(img1, img2)
 
-        d_metric1, log_s1 = self._run_scale_align(
-            img1, img2, intr1, intr2, extr1, extr2, f_mono1, f_mono2, d_rel1
-        )
-        d_metric2, log_s2 = self._run_scale_align(
-            img2, img1, intr2, intr1, extr2, extr1, f_mono2, f_mono1, d_rel2
-        )
+        def run_baseline_scale_align():
+            d_m1, log_1 = self._run_scale_align(
+                img1, img2, intr1, intr2, extr1, extr2, f_mono1, f_mono2, d_rel1
+            )
+            d_m2, log_2 = self._run_scale_align(
+                img2, img1, intr2, intr1, extr2, extr1, f_mono2, f_mono1, d_rel2
+            )
+            return d_m1, d_m2, log_1, log_2
+
+        if self.sapd_pipeline is not None:
+            sapd = self.sapd_pipeline(data, d_rel1, d_rel2)
+            d_metric1 = sapd["d_pseudo_l"]
+            d_metric2 = sapd["d_pseudo_r"]
+            log_s1 = torch.zeros(bsz, device=img1.device, dtype=img1.dtype)
+            log_s2 = torch.zeros(bsz, device=img1.device, dtype=img1.dtype)
+            data["sapd"] = sapd
+        else:
+            d_metric1, d_metric2, log_s1, log_s2 = run_baseline_scale_align()
 
         lr_img = torch.cat([img1, img2], dim=0)
-        lr_depth = torch.cat([d_metric1, d_metric2], dim=0)
         lr_img_feat = self.img_encoder(lr_img)
 
-        rot_maps, scale_maps, opacity_maps, depth_res = self.gs_parm_regresser(
-            lr_img, lr_depth, lr_img_feat
+        parent = self.bgl_lifting(
+            img_lr=lr_img,
+            d_pseudo_l=d_metric1,
+            d_pseudo_r=d_metric2,
+            img_feat=lr_img_feat,
+            intr_l=intr1,
+            intr_r=intr2,
+            extr_l=extr1,
+            extr_r=extr2,
         )
-        l_resdepth, r_resdepth = torch.split(depth_res, [bsz, bsz], dim=0)
+        left_parent = parent["left"]
+        right_parent = parent["right"]
+        d_final1 = left_parent["d_final"]
+        d_final2 = right_parent["d_final"]
 
-        d_final1 = F.softplus(d_metric1 + l_resdepth) + 1e-3
-        d_final2 = F.softplus(d_metric2 + r_resdepth) + 1e-3
+        if parent["mode"] == "bounded_log":
+            data["bgl"] = {
+                "mode": parent["mode"],
+                "delta_max": parent["delta_max"],
+                "raw_delta_l": left_parent["raw_delta"],
+                "raw_delta_r": right_parent["raw_delta"],
+                "delta_l": left_parent["delta"],
+                "delta_r": right_parent["delta"],
+                "ratio_l": left_parent["ratio"],
+                "ratio_r": right_parent["ratio"],
+            }
 
-        xyz1 = depth_to_pointcloud(d_final1, intr1, extr1)
-        xyz2 = depth_to_pointcloud(d_final2, intr2, extr2)
-
-        rot_l, rot_r = torch.split(rot_maps, [bsz, bsz], dim=0)
-        scale_l, scale_r = torch.split(scale_maps, [bsz, bsz], dim=0)
-        opacity_l, opacity_r = torch.split(opacity_maps, [bsz, bsz], dim=0)
-
-        for view_key, rot_map, scale_map, opacity_map, xyz in [
-            ("lmain", rot_l, scale_l, opacity_l, xyz1),
-            ("rmain", rot_r, scale_r, opacity_r, xyz2),
+        for view_key, parent_view in [
+            ("lmain", left_parent),
+            ("rmain", right_parent),
         ]:
             view = data[view_key]
-            view["xyz"] = xyz
-            view["rot_maps"] = rot_map
-            view["scale_maps"] = scale_map
-            view["opacity_maps"] = opacity_map
+            view["xyz"] = parent_view["xyz"]
+            view["rot_maps"] = parent_view["rot_maps"]
+            view["scale_maps"] = parent_view["scale_maps"]
+            view["opacity_maps"] = parent_view["opacity_maps"]
 
             if "mask" in view:
                 valid = view["mask"][:, :1] > 0.5
             else:
                 valid = torch.ones(
-                    bsz, 1, height, width, dtype=torch.bool, device=xyz.device
+                    bsz,
+                    1,
+                    height,
+                    width,
+                    dtype=torch.bool,
+                    device=parent_view["xyz"].device,
                 )
             view["pts_valid"] = valid.view(bsz, -1)
 
@@ -214,7 +272,95 @@ class PAGSplat(nn.Module):
         data["final_depth_r"] = d_final2
         data["log_scale_l"] = log_s1
         data["log_scale_r"] = log_s2
-        data["novel_view"]["scale_regular"] = torch.mean(scale_maps)
+        data["novel_view"]["scale_regular"] = torch.mean(parent["lr"]["scale_maps"])
+        if self.use_wgs:
+            split_prior = dual_domain_split_prior(
+                f_mono1,
+                d_metric1,
+                feature_weight=self.wgs_feature_weight,
+                depth_weight=self.wgs_depth_weight,
+            )
+            if self.wgs_version == "learned":
+                depth_grad = dual_domain_split_prior(
+                    d_metric1,
+                    d_metric1,
+                    feature_weight=0.0,
+                    depth_weight=1.0,
+                )
+                p_split = self.wgs_split_head(
+                    f_mono1,
+                    split_prior,
+                    data["lmain"]["opacity_maps"],
+                    data["lmain"]["scale_maps"],
+                    depth_grad,
+                )
+                budget_loss = split_budget_loss(p_split, self.wgs_split_ratio)
+            else:
+                p_split = split_prior
+                budget_loss = split_prior.new_tensor(0.0)
+            split_mask_4d = topk_split_mask(p_split, split_ratio=self.wgs_split_ratio)
+            split_mask = split_mask_4d.view(bsz, -1)
+            parent_pack = pack_parent_gaussians(data)
+            parent_uv = torch.stack(
+                torch.meshgrid(
+                    torch.arange(width, device=img1.device, dtype=img1.dtype),
+                    torch.arange(height, device=img1.device, dtype=img1.dtype),
+                    indexing="ij",
+                ),
+                dim=-1,
+            ).transpose(0, 1).reshape(1, height * width, 2).expand(bsz, -1, -1)
+            parent_depth = d_final1.view(bsz, -1, 1)
+            parent_pack_left = {
+                "uv": parent_uv,
+                "depth": parent_depth,
+                "xyz": data["lmain"]["xyz"],
+                "rotation": data["lmain"]["rot_maps"].permute(0, 2, 3, 1).reshape(bsz, -1, 4),
+                "scale": data["lmain"]["scale_maps"].permute(0, 2, 3, 1).reshape(bsz, -1, 3),
+                "opacity": data["lmain"]["opacity_maps"].permute(0, 2, 3, 1).reshape(bsz, -1, 1),
+                "rgb": (data["lmain"]["img"].permute(0, 2, 3, 1).reshape(bsz, -1, 3) * 0.5 + 0.5).clamp(0.0, 1.0),
+            }
+            child_pack = self.wgs_child_generator(
+                parent_pack_left,
+                split_mask,
+                intr1,
+                extr1,
+            )
+            child_render_pack = {
+                "xyz": child_pack["xyz"],
+                "rgb": child_pack["rgb"],
+                "rotation": child_pack["rotation"],
+                "scale": child_pack["scale"],
+                "opacity": child_pack["opacity"],
+                "valid": child_pack["child_mask"],
+            }
+            child_opacity = child_pack["opacity"]
+            child_scale = child_pack["scale"]
+            child_opacity_map = torch.zeros_like(data["lmain"]["opacity_maps"])
+            child_scale_map = torch.zeros_like(data["lmain"]["scale_maps"])
+            if child_opacity.numel():
+                flat_opacity = child_opacity_map.view(bsz, 1, -1)
+                flat_scale = child_scale_map.view(bsz, 3, -1)
+                for batch_idx in range(bsz):
+                    parent_idx = child_pack["parent_index"][batch_idx]
+                    valid_child = child_pack["child_mask"][batch_idx]
+                    if valid_child.any():
+                        selected = parent_idx[valid_child]
+                        flat_opacity[batch_idx, :, selected] = child_opacity[batch_idx, valid_child].transpose(0, 1)
+                        flat_scale[batch_idx, :, selected] = child_scale[batch_idx, valid_child].transpose(0, 1)
+            data["wgs"] = {
+                "split_prior": split_prior,
+                "p_split": p_split,
+                "split_mask": split_mask,
+                "child_opacity": child_opacity_map,
+                "child_scale": child_scale_map,
+                "child_count": int(child_pack["xyz"].shape[1]),
+                "split_ratio_actual": float(split_mask.float().mean().item()),
+                "parent_count": int(parent_pack["xyz"].shape[1]),
+                "version": self.wgs_version,
+                "budget_loss": float(budget_loss.detach().cpu()),
+                "p_split_mean": float(p_split.detach().mean().cpu()),
+            }
+            data["novel_view"]["gaussian_pack"] = concat_children(parent_pack, child_render_pack)
 
         return data
 
@@ -272,6 +418,14 @@ def build_pag_splat(
     gru_iters: int = 3,
     gru_hidden_ch: int = 64,
     rgb_encoder_dims: list[int] | None = None,
+    sapd_pipeline: SAPDPipeline | None = None,
+    use_bgl: bool = False,
+    bgl_delta_max: float = 0.10,
+    use_wgs: bool = False,
+    wgs_version: str = "deterministic",
+    wgs_split_ratio: float = 0.15,
+    wgs_feature_weight: float = 0.5,
+    wgs_depth_weight: float = 0.5,
 ) -> PAGSplat:
     """
     构建简化版 PAGSplat 模型。
@@ -324,5 +478,13 @@ def build_pag_splat(
         gs_decoder_dims=dec_dims,
         head_dim=head_ch,
         t12_mode=t12_mode,
+        sapd_pipeline=sapd_pipeline,
+        use_bgl=use_bgl,
+        bgl_delta_max=bgl_delta_max,
+        use_wgs=use_wgs,
+        wgs_version=wgs_version,
+        wgs_split_ratio=wgs_split_ratio,
+        wgs_feature_weight=wgs_feature_weight,
+        wgs_depth_weight=wgs_depth_weight,
     ).to(device)
     return model

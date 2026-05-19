@@ -80,6 +80,8 @@ def file_backup(exp_path, cfg, train_script):
     backup_items = [
         "src/train.py",
         "src/vpd_feedgs",
+        "src/pag_splat_0307",
+        "src/saw_splat",
         "src/third_party/gaussian_renderer",
         "data",
         "config",

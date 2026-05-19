@@ -21,9 +21,12 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from data.datasets import build_pag_dataset
+from saw_splat.losses import anchor_chamfer_distance_loss, compute_total_loss
+from saw_splat.sapd.pipeline import SAPDPipeline
+from saw_splat.utils.visualization import compose_eval_panels
 from vpd_feedgs.config import load_config
 from vpd_feedgs.image_utils import psnr
-from vpd_feedgs.loss_utils import l1_loss, ssim
+from vpd_feedgs.loss_utils import ssim
 from vpd_feedgs.model import build_pag_splat
 from vpd_feedgs.rendering import pts2render
 from vpd_feedgs.train_recorder import Logger, file_backup
@@ -43,57 +46,32 @@ def move_data_to_cuda(data: dict) -> dict:
     return data
 
 
-def chamfer_distance_loss(
-    xyz1: torch.Tensor,
-    xyz2: torch.Tensor,
-    valid1: torch.Tensor | None = None,
-    valid2: torch.Tensor | None = None,
-    n_samples: int = 5000,
-    chunk: int = 512,
-) -> torch.Tensor:
-    losses = []
-    for batch_idx in range(xyz1.shape[0]):
-        pts1 = xyz1[batch_idx]
-        pts2 = xyz2[batch_idx]
-
-        if valid1 is not None:
-            pts1 = pts1[valid1[batch_idx].bool()]
-        if valid2 is not None:
-            pts2 = pts2[valid2[batch_idx].bool()]
-
-        if pts1.shape[0] < 2 or pts2.shape[0] < 2:
-            continue
-
-        n1 = min(n_samples, pts1.shape[0])
-        n2 = min(n_samples, pts2.shape[0])
-        p1 = pts1[torch.randperm(pts1.shape[0], device=pts1.device)[:n1]].unsqueeze(0)
-        p2 = pts2[torch.randperm(pts2.shape[0], device=pts2.device)[:n2]].unsqueeze(0)
-
-        min_sq_12 = []
-        for i in range(0, n1, chunk):
-            sub = p1[:, i:i + chunk]
-            d2 = ((sub.unsqueeze(2) - p2.unsqueeze(1)) ** 2).sum(-1)
-            min_sq_12.append(d2.min(dim=2).values)
-
-        min_sq_21 = []
-        for j in range(0, n2, chunk):
-            sub = p2[:, j:j + chunk]
-            d2 = ((sub.unsqueeze(2) - p1.unsqueeze(1)) ** 2).sum(-1)
-            min_sq_21.append(d2.min(dim=2).values)
-
-        cd_12 = torch.cat(min_sq_12, dim=1).mean()
-        cd_21 = torch.cat(min_sq_21, dim=1).mean()
-        losses.append((cd_12 + cd_21) * 0.5)
-
-    if not losses:
-        return xyz1.new_tensor(0.0)
-    return torch.stack(losses).mean()
-
-
 class VPDFeedGSTrainer:
     def __init__(self, cfg):
         self.cfg = cfg
         pag_cfg = cfg.pagsplat
+        method_cfg = getattr(cfg, "method", {})
+        use_sapd = bool(getattr(method_cfg, "use_sapd", False))
+        sapd_pipeline = None
+        if use_sapd:
+            sapd_cfg = cfg.sapd
+            sapd_pipeline = SAPDPipeline(
+                min_matches=sapd_cfg.min_matches,
+                min_inliers=sapd_cfg.min_inliers,
+                min_inlier_ratio=sapd_cfg.min_inlier_ratio,
+                ransac_iters=sapd_cfg.ransac_iters,
+                affine_space=sapd_cfg.affine_space,
+                inlier_thresh=sapd_cfg.inlier_thresh,
+                max_keypoints=getattr(sapd_cfg, "max_keypoints", 2048),
+                match_resize=getattr(sapd_cfg, "match_resize", 1024),
+                superpoint_detection_threshold=getattr(sapd_cfg, "superpoint_detection_threshold", 0.0005),
+                superpoint_nms_radius=getattr(sapd_cfg, "superpoint_nms_radius", 4),
+                lightglue_filter_threshold=getattr(sapd_cfg, "lightglue_filter_threshold", 0.1),
+                lightglue_depth_confidence=getattr(sapd_cfg, "lightglue_depth_confidence", 0.95),
+                lightglue_width_confidence=getattr(sapd_cfg, "lightglue_width_confidence", 0.99),
+                device="cuda",
+            )
+            logging.info("SAPD enabled: online SuperPoint+LightGlue matcher")
 
         ckpt_for_detect = cfg.restore_ckpt or cfg.stage1_ckpt or None
         self.model = build_pag_splat(
@@ -109,6 +87,14 @@ class VPDFeedGSTrainer:
             device="cuda",
             ckpt_path=ckpt_for_detect,
             rgb_encoder_dims=list(cfg.model.rgb_encoder_dims),
+            sapd_pipeline=sapd_pipeline,
+            use_bgl=bool(getattr(method_cfg, "use_bgl", False)),
+            bgl_delta_max=cfg.bgl.delta_max,
+            use_wgs=bool(getattr(method_cfg, "use_wgs", False)),
+            wgs_version=cfg.wgs.version,
+            wgs_split_ratio=cfg.wgs.split_ratio,
+            wgs_feature_weight=cfg.wgs.feature_weight,
+            wgs_depth_weight=cfg.wgs.depth_weight,
         )
 
         for name, count in self.model.count_parameters().items():
@@ -162,6 +148,38 @@ class VPDFeedGSTrainer:
         self.model.train()
         self.model.prior_extractor.da3_net.eval()
 
+    @staticmethod
+    def _anchor_chamfer_from_sapd(data: dict) -> torch.Tensor:
+        sapd = data.get("sapd")
+        if not isinstance(sapd, dict) or sapd.get("source_l") != "sparse_anchor":
+            return data["lmain"]["xyz"].new_tensor(0.0)
+        tri = sapd.get("triangulation")
+        if not isinstance(tri, dict):
+            return data["lmain"]["xyz"].new_tensor(0.0)
+        uv_l = tri.get("uv_i")
+        uv_r = tri.get("uv_j")
+        if not isinstance(uv_l, torch.Tensor) or not isinstance(uv_r, torch.Tensor):
+            return data["lmain"]["xyz"].new_tensor(0.0)
+        inlier_mask = None
+        fit_l = sapd.get("fit_l")
+        fit_r = sapd.get("fit_r")
+        if isinstance(fit_l, dict) and isinstance(fit_l.get("inlier_mask"), torch.Tensor):
+            inlier_mask = fit_l["inlier_mask"]
+        if isinstance(fit_r, dict) and isinstance(fit_r.get("inlier_mask"), torch.Tensor):
+            right_mask = fit_r["inlier_mask"]
+            inlier_mask = right_mask if inlier_mask is None else (inlier_mask.bool() & right_mask.bool())
+        height = int(data["lmain"]["img"].shape[-2])
+        width = int(data["lmain"]["img"].shape[-1])
+        return anchor_chamfer_distance_loss(
+            data["lmain"]["xyz"],
+            data["rmain"]["xyz"],
+            uv_l=uv_l,
+            uv_r=uv_r,
+            height=height,
+            width=width,
+            inlier_mask=inlier_mask,
+        )
+
     def fetch_data(self, phase: str) -> dict:
         if phase == "train":
             try:
@@ -179,6 +197,7 @@ class VPDFeedGSTrainer:
 
     def train(self) -> None:
         pag_cfg = self.cfg.pagsplat
+        loss_cfg = self.cfg.loss
         bg = self.cfg.dataset.bg_color
 
         for _ in tqdm(range(self.total_steps, self.cfg.num_steps)):
@@ -190,22 +209,22 @@ class VPDFeedGSTrainer:
                 data = pts2render(data, bg_color=bg)
                 render_novel = data["novel_view"]["img_pred"]
                 gt_novel = data["novel_view"]["img"]
-
-                ll1 = l1_loss(render_novel, gt_novel)
-                lssim = 1.0 - ssim(render_novel, gt_novel)
-                lscale = data["novel_view"]["scale_regular"]
-                lchamfer = chamfer_distance_loss(
-                    data["lmain"]["xyz"],
-                    data["rmain"]["xyz"],
-                    valid1=data["lmain"]["pts_valid"],
-                    valid2=data["rmain"]["pts_valid"],
-                    n_samples=pag_cfg.chamfer_samples,
-                )
-                loss = (
-                    0.8 * ll1
-                    + 0.2 * lssim
-                    + pag_cfg.loss_scale * lscale
-                    + pag_cfg.loss_chamfer * lchamfer
+                lchamfer = self._anchor_chamfer_from_sapd(data)
+                loss, loss_metrics = compute_total_loss(
+                    render_novel,
+                    gt_novel,
+                    scale_regular=data["novel_view"].get("scale_regular"),
+                    opacity_regular=None,
+                    delta=data.get("bgl", {}).get("delta_l"),
+                    chamfer=lchamfer,
+                    rgb_l1=loss_cfg.rgb_l1,
+                    rgb_ssim=loss_cfg.rgb_ssim,
+                    delta_weight=loss_cfg.delta_reg,
+                    anchor_weight=loss_cfg.anchor_depth,
+                    reprojection_weight=loss_cfg.reprojection_depth,
+                    scale_weight=loss_cfg.scale_reg,
+                    opacity_weight=loss_cfg.opacity_reg,
+                    chamfer_weight=loss_cfg.chamfer,
                 )
 
             self.scaler.scale(loss).backward()
@@ -219,10 +238,15 @@ class VPDFeedGSTrainer:
             self.scaler.update()
 
             self.logger.push({
-                "l1": ll1.item(),
-                "ssim": lssim.item(),
-                "scale": lscale.item(),
-                "chamfer": lchamfer.item(),
+                "loss/rgb": loss_metrics["loss/rgb"],
+                "loss/l1": loss_metrics["loss/l1"],
+                "loss/ssim": loss_metrics["loss/ssim"],
+                "loss/delta_reg": loss_metrics["loss/delta_reg"],
+                "loss/anchor_depth": loss_metrics["loss/anchor_depth"],
+                "loss/reprojection_depth": loss_metrics["loss/reprojection_depth"],
+                "loss/scale": loss_metrics["loss/scale"],
+                "loss/opacity": loss_metrics["loss/opacity"],
+                "loss/chamfer": loss_metrics["loss/chamfer"],
             })
 
             current_step = self.total_steps + 1
@@ -231,6 +255,89 @@ class VPDFeedGSTrainer:
                 self.logger.writer.add_scalar(
                     "lr", self.optimizer.param_groups[0]["lr"], current_step
                 )
+                if "sapd" in data:
+                    self.logger.writer.add_scalar(
+                        "sapd/match_count",
+                        data["sapd"].get("match_count", 0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/valid_tri_count",
+                        data["sapd"].get("valid_tri_count", 0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/keypoint_count_l",
+                        data["sapd"].get("keypoint_count_l", 0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/keypoint_count_r",
+                        data["sapd"].get("keypoint_count_r", 0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/match_ms",
+                        data["sapd"].get("match_ms", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/triangulation_ms",
+                        data["sapd"].get("triangulation_ms", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/calibration_ms",
+                        data["sapd"].get("calibration_ms", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/total_ms",
+                        data["sapd"].get("total_ms", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "sapd/inlier_ratio",
+                        data["sapd"].get("mean_inlier_ratio", 0.0),
+                        current_step,
+                    )
+                if "bgl" in data:
+                    self.logger.writer.add_scalar(
+                        "bgl/delta_abs_max",
+                        data["bgl"]["delta_l"].detach().abs().max().item(),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "bgl/ratio_min",
+                        data["bgl"]["ratio_l"].detach().min().item(),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "bgl/ratio_max",
+                        data["bgl"]["ratio_l"].detach().max().item(),
+                        current_step,
+                    )
+                if "wgs" in data:
+                    self.logger.writer.add_scalar(
+                        "wgs/child_count",
+                        data["wgs"].get("child_count", 0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "wgs/split_ratio_actual",
+                        data["wgs"].get("split_ratio_actual", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "wgs/budget_loss",
+                        data["wgs"].get("budget_loss", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "wgs/p_split_mean",
+                        data["wgs"].get("p_split_mean", 0.0),
+                        current_step,
+                    )
             if current_step % self.cfg.record.eval_freq == 0:
                 self.total_steps = current_step
                 self.run_eval()
@@ -448,128 +555,90 @@ class VPDFeedGSTrainer:
 
         height = int(render_novel.shape[-2])
         width = int(render_novel.shape[-1])
-        lm = data["lmain"]
-        rm = data["rmain"]
+        panels = compose_eval_panels(data, height=height, width=width)
+        for name, image in panels.items():
+            cv2.imwrite(str(subdir / f"{name}.jpg"), image[:, :, ::-1])
 
+        # Keep the original 0517 baseline outputs.
         def resize_h(image: np.ndarray, target_h: int) -> np.ndarray:
             if image.shape[0] == target_h:
                 return image
             target_w = max(1, int(image.shape[1] * target_h / image.shape[0]))
             return cv2.resize(image, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
-        def save(name: str, image: np.ndarray) -> None:
-            out = image
-            if out.shape[:2] != (height, width):
-                out = cv2.resize(out, (width, height), interpolation=cv2.INTER_LINEAR)
-            cv2.imwrite(str(subdir / name), out[:, :, ::-1])
-
-        def save_cmp(name: str, *panels: np.ndarray) -> None:
-            combined = np.concatenate([resize_h(panel, height) for panel in panels], axis=1)
+        def save_cmp(name: str, *panels_np: np.ndarray) -> None:
+            combined = np.concatenate([resize_h(panel, height) for panel in panels_np], axis=1)
             cv2.imwrite(str(subdir / name), combined[:, :, ::-1])
 
         render_np = self._img_tensor_to_np(render_novel)
         gt_np = self._img_tensor_to_np(gt_novel)
         diff_np = self._diff_to_color(render_novel - gt_novel, label="Diff")
-        img_l_vis = self._img_tensor_to_np(lm["img"] * 0.5 + 0.5)
-        img_r_vis = self._img_tensor_to_np(rm["img"] * 0.5 + 0.5)
-        save("render.jpg", render_np)
-        save("gt.jpg", gt_np)
+        img_l_vis = self._img_tensor_to_np(data["lmain"]["img"] * 0.5 + 0.5)
+        img_r_vis = self._img_tensor_to_np(data["rmain"]["img"] * 0.5 + 0.5)
+        cam_id_l = data.get("cam_id_l", "L")
+        cam_id_r = data.get("cam_id_r", "R")
+        cam_id_n = data.get("cam_id_n", "N")
+        save_cmp("cmp_render.jpg", self._labeled(img_l_vis, f"Input #{cam_id_l}"), self._labeled(img_r_vis, f"Input #{cam_id_r}"), self._labeled(render_np, f"Render #{cam_id_n}"), self._labeled(gt_np, f"GT #{cam_id_n}"), self._labeled(diff_np, ""))
 
-        def _cam_id(key, default):
-            value = data.get(key, default)
-            if isinstance(value, torch.Tensor):
-                return value.item()
-            if isinstance(value, (list, tuple)):
-                return value[0] if value else default
-            return value
-
-        cam_id_l = _cam_id("cam_id_l", "L")
-        cam_id_r = _cam_id("cam_id_r", "R")
-        cam_id_n = _cam_id("cam_id_n", "N")
-
-        row_top = np.concatenate([
-            self._labeled(img_l_vis, f"Input #{cam_id_l}"),
-            self._labeled(img_r_vis, f"Input #{cam_id_r}"),
-        ], axis=1)
-        row_bot = np.concatenate([
-            self._labeled(render_np, f"Render #{cam_id_n}"),
-            self._labeled(gt_np, f"GT #{cam_id_n}"),
-            self._labeled(diff_np, ""),
-        ], axis=1)
-
-        target_w = max(row_top.shape[1], row_bot.shape[1])
-
-        def pad_width(image: np.ndarray, target: int) -> np.ndarray:
-            pad = target - image.shape[1]
-            if pad <= 0:
-                return image
-            left = pad // 2
-            right = pad - left
-            return np.pad(
-                image,
-                ((0, 0), (left, right), (0, 0)),
-                mode="constant",
-                constant_values=255,
-            )
-
-        cmp_render = np.concatenate(
-            [pad_width(row_top, target_w), pad_width(row_bot, target_w)], axis=0
-        )
-        cv2.imwrite(str(subdir / "cmp_render.jpg"), cmp_render[:, :, ::-1])
-
-        if cover_mask is None:
-            bg = torch.tensor(self.cfg.dataset.bg_color, device=render_novel.device).view(1, 3, 1, 1)
-            cover_mask = (render_novel - bg).abs().sum(dim=1, keepdim=True) > 1e-3
-        mask_float = cover_mask.float()
+        bg = torch.tensor(self.cfg.dataset.bg_color, device=render_novel.device).view(1, 3, 1, 1)
+        cover_mask = ((render_novel - bg).abs().sum(dim=1, keepdim=True) > 1e-3).float()
         white_bg = torch.ones_like(render_novel)
-        render_masked = render_novel * mask_float + white_bg * (1 - mask_float)
-        gt_masked = gt_novel * mask_float + white_bg * (1 - mask_float)
-        mask_np = self._mask_to_color(mask_float)
-        render_masked_np = self._img_tensor_to_np(render_masked)
-        gt_masked_np = self._img_tensor_to_np(gt_masked)
-        diff_masked_np = self._diff_to_color((render_novel - gt_novel) * mask_float, label="Diff(masked)")
+        render_masked = render_novel * cover_mask + white_bg * (1 - cover_mask)
+        gt_masked = gt_novel * cover_mask + white_bg * (1 - cover_mask)
         save_cmp(
             "cmp_psnr.jpg",
-            self._labeled(render_masked_np, "Render(masked)"),
-            self._labeled(gt_masked_np, "GT(masked)"),
-            self._labeled(diff_masked_np, "Diff(masked)"),
-            self._labeled(mask_np, f"Coverage {mask_float.mean().item() * 100:.1f}%"),
+            self._labeled(self._img_tensor_to_np(render_masked), "Render(masked)"),
+            self._labeled(self._img_tensor_to_np(gt_masked), "GT(masked)"),
+            self._labeled(self._diff_to_color((render_novel - gt_novel) * cover_mask, label="Diff(masked)"), "Diff(masked)"),
+            self._labeled(self._mask_to_color(cover_mask), f"Coverage {cover_mask.mean().item() * 100:.1f}%"),
         )
-
-        img_l_np = self._img_tensor_to_np(lm["img"] * 0.5 + 0.5)
-        img_r_np = self._img_tensor_to_np(rm["img"] * 0.5 + 0.5)
+        save_cmp("cmp_color.jpg", self._labeled(img_l_vis, "Img_L(ref)"), self._labeled(img_l_vis, "Img_L"), self._labeled(img_r_vis, "Img_R"))
         save_cmp(
-            "cmp_color.jpg",
-            self._labeled(img_l_np, "Img_L(ref)"),
-            self._labeled(img_l_np, "Img_L"),
-            self._labeled(img_r_np, "Img_R"),
+            "cmp_depth_l.jpg",
+            self._depth_to_color(data["metric_depth_l"], label=f"Metric_L logS={float(data['log_scale_l'][0].detach().cpu()):.3f}"),
+            self._depth_to_color(data["final_depth_l"], label="Final_L"),
+            self._diff_to_color(data["final_depth_l"] - data["metric_depth_l"], label="Delta_L"),
         )
-
-        log_s_l = float(data["log_scale_l"][0].detach().cpu())
-        log_s_r = float(data["log_scale_r"][0].detach().cpu())
-        d_metric_l = self._depth_to_color(data["metric_depth_l"], label=f"Metric_L logS={log_s_l:.3f}")
-        d_metric_r = self._depth_to_color(data["metric_depth_r"], label=f"Metric_R logS={log_s_r:.3f}")
-        d_final_l = self._depth_to_color(data["final_depth_l"], label="Final_L")
-        d_final_r = self._depth_to_color(data["final_depth_r"], label="Final_R")
-        d_delta_l = self._diff_to_color(data["final_depth_l"] - data["metric_depth_l"], label="Delta_L")
-        d_delta_r = self._diff_to_color(data["final_depth_r"] - data["metric_depth_r"], label="Delta_R")
-        save_cmp("cmp_depth_l.jpg", d_metric_l, d_final_l, d_delta_l)
-        save_cmp("cmp_depth_r.jpg", d_metric_r, d_final_r, d_delta_r)
-        save_cmp("cmp_depth_lr.jpg", d_metric_l, d_metric_r)
-
-        valid_l = self._mask_to_color(lm["pts_valid"][0].view(height, width))
-        opacity_l = self._opacity_to_color(lm["opacity_maps"], height, width)
-        save_cmp("cmp_geom.jpg", self._labeled(valid_l, "PtsValid"), self._labeled(opacity_l, "Opacity_L"))
-
-        xyz_merged = torch.cat([lm["xyz"], rm["xyz"]], dim=1)
-        pts_l = self._pts_scatter(lm["xyz"], height, width, "Left Point Cloud")
-        pts_r = self._pts_scatter(rm["xyz"], height, width, "Right Point Cloud")
-        pts_m = self._pts_scatter(xyz_merged, height, width, "Merged Point Cloud")
-        save_cmp("cmp_pts.jpg", pts_l, pts_r, pts_m)
+        save_cmp(
+            "cmp_depth_r.jpg",
+            self._depth_to_color(data["metric_depth_r"], label=f"Metric_R logS={float(data['log_scale_r'][0].detach().cpu()):.3f}"),
+            self._depth_to_color(data["final_depth_r"], label="Final_R"),
+            self._diff_to_color(data["final_depth_r"] - data["metric_depth_r"], label="Delta_R"),
+        )
+        save_cmp("cmp_depth_lr.jpg", self._depth_to_color(data["metric_depth_l"], label="Metric_L"), self._depth_to_color(data["metric_depth_r"], label="Metric_R"))
+        save_cmp("cmp_geom.jpg", self._labeled(self._mask_to_color(data["lmain"]["pts_valid"][0].view(height, width)), "PtsValid"), self._labeled(self._opacity_to_color(data["lmain"]["opacity_maps"], height, width), "Opacity_L"))
+        xyz_merged = torch.cat([data["lmain"]["xyz"], data["rmain"]["xyz"]], dim=1)
+        save_cmp(
+            "cmp_pts.jpg",
+            self._pts_scatter(data["lmain"]["xyz"], height, width, "Left Point Cloud"),
+            self._pts_scatter(data["rmain"]["xyz"], height, width, "Right Point Cloud"),
+            self._pts_scatter(xyz_merged, height, width, "Merged Point Cloud"),
+        )
+        if "wgs" in data:
+            wgs = data["wgs"]
+            split_prior = wgs.get("split_prior")
+            split_mask = wgs.get("split_mask")
+            child_opacity = wgs.get("child_opacity", data["lmain"]["opacity_maps"])
+            child_scale = wgs.get("child_scale", data["lmain"]["scale_maps"])
+            if split_prior is not None:
+                split_prior_np = self._depth_to_color(split_prior, label="Split Prior")
+            else:
+                split_prior_np = np.ones((height, width, 3), dtype=np.uint8) * 255
+            if isinstance(split_mask, torch.Tensor):
+                split_mask_np = self._mask_to_color(split_mask.view(1, 1, height, width))
+            else:
+                split_mask_np = np.ones((height, width, 3), dtype=np.uint8) * 255
+            save_cmp(
+                "cmp_wgs.jpg",
+                self._labeled(split_prior_np, "Split Prior"),
+                self._labeled(split_mask_np, f"Split Mask {wgs.get('split_ratio_actual', 0.0):.3f}"),
+                self._labeled(self._opacity_to_color(child_opacity, height, width), "Child Opacity"),
+                self._labeled(self._depth_to_color(child_scale[:, :1], label="Child Scale"), "Child Scale"),
+            )
 
         tag_safe = dataset_tag.replace("/", "_") if dataset_tag else "default"
         quick_path = step_dir / f"overview_{tag_safe}.jpg"
-        cv2.imwrite(str(quick_path), np.concatenate([render_np, gt_np], axis=1)[:, :, ::-1])
+        cv2.imwrite(str(quick_path), panels["overview"][:, :, ::-1])
 
     def load_ckpt(
         self,
@@ -611,6 +680,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exp_name", default=None)
     parser.add_argument("--da3_checkpoint", default=None)
     parser.add_argument("--num_steps", type=int, default=None)
+    parser.add_argument("--use_sapd", action="store_true", help="Enable SAPD pseudo-depth path.")
+    parser.add_argument("--use_bgl", action="store_true", help="Enable bounded Gaussian lifting residual.")
+    parser.add_argument("--use_wgs", action="store_true", help="Enable WGS parent+child Gaussian path.")
+    parser.add_argument("--wgs_version", default=None, choices=["deterministic", "learned"])
     return parser.parse_args()
 
 
@@ -621,13 +694,22 @@ def main() -> None:
     )
     args = parse_args()
     cfg = load_config(args.config)
-
     if args.da3_checkpoint:
         cfg.pagsplat.da3_checkpoint = args.da3_checkpoint
+    elif not getattr(cfg.pagsplat, "da3_checkpoint", None):
+        cfg.pagsplat.da3_checkpoint = "/data/sifang/.cache/huggingface/hub/models--depth-anything--DA3-SMALL/snapshots/e08cab65ca0ec38e7826075418411ab90cab4da3"
     if args.num_steps is not None:
         cfg.num_steps = args.num_steps
     if args.restore_ckpt:
         cfg.restore_ckpt = args.restore_ckpt
+    if args.use_sapd:
+        cfg.method.use_sapd = True
+    if args.use_bgl:
+        cfg.method.use_bgl = True
+    if args.use_wgs:
+        cfg.method.use_wgs = True
+    if args.wgs_version is not None:
+        cfg.wgs.version = args.wgs_version
 
     today = datetime.today()
     exp_name = args.exp_name or f"{cfg.name}_{today.month:02d}{today.day:02d}"
@@ -650,7 +732,12 @@ def main() -> None:
     torch.manual_seed(1314)
     np.random.seed(1314)
 
-    trainer = VPDFeedGSTrainer(cfg)
+    if getattr(cfg.method, "name", "") == "pag_splat_0307":
+        from pag_splat_0307.trainer import PAGSplat0307Trainer
+
+        trainer = PAGSplat0307Trainer(cfg)
+    else:
+        trainer = VPDFeedGSTrainer(cfg)
     trainer.train()
 
 

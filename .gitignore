@@ -3,3 +3,5 @@
 .agents
 .codex
 src/third_party/gaussian_splatting/
+insights/
+.pytest_cache/

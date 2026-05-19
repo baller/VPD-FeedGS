@@ -8,11 +8,26 @@ def pts2render(data, bg_color):
     :return: rbg render result in [0, 1]
     '''
     from third_party.gaussian_renderer import render
+    from saw_splat.render import concat_children, pack_parent_gaussians
 
     bs = data['lmain']['img'].shape[0]
 
     render_novel_list = []
     for i in range(bs):
+        if "novel_view" in data and "gaussian_pack" in data["novel_view"]:
+            gaussian_pack = data["novel_view"]["gaussian_pack"]
+            render_novel_i = render(
+                data,
+                i,
+                gaussian_pack["xyz"][i],
+                gaussian_pack["rgb"][i],
+                gaussian_pack["rotation"][i],
+                gaussian_pack["scale"][i],
+                gaussian_pack["opacity"][i],
+                bg_color=bg_color,
+            )
+            render_novel_list.append(render_novel_i.unsqueeze(0))
+            continue
         xyz_i_valid = []
         rgb_i_valid = []
         rot_i_valid = []

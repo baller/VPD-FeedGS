@@ -14,12 +14,28 @@ def test_config_and_core_imports():
     from vpd_feedgs.config import load_config
     from vpd_feedgs.model import PAGSplat, build_pag_splat
     from vpd_feedgs.rendering import pts2render
+    from saw_splat.config import resolve_method_flags
     from data.datasets import build_pag_dataset
 
     cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
     assert cfg.name == "vpd_feedgs"
     assert cfg.pagsplat.feat_channels == 256
-    assert cfg.dataset.target_hw == [512, 512]
+    assert cfg.dataset.target_hw == [1024, 1024]
+    assert cfg.method.name == "saw_splat"
+    assert cfg.method.use_sapd is False
+    assert cfg.method.use_bgl is False
+    assert cfg.method.use_wgs is False
+    assert set(cfg.method.keys()) == {"name", "use_sapd", "use_bgl", "use_wgs"}
+    assert cfg.sapd.affine_space == "inverse_depth"
+    assert cfg.bgl.delta_max == 0.10
+    assert cfg.wgs.split_ratio == 0.15
+    assert cfg.loss.chamfer == 0.50
+    flags = resolve_method_flags(cfg)
+    assert flags == {
+        "use_sapd": False,
+        "use_bgl": False,
+        "use_wgs": False,
+    }
     assert PAGSplat is not None
     assert build_pag_splat is not None
     assert pts2render is not None
