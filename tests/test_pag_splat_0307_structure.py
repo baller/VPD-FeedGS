@@ -30,3 +30,11 @@ def test_pag_splat_0307_config_selects_legacy_method():
     assert cfg["dataset"]["source_id"] == [0, 1]
     assert cfg["dataset"]["train_novel_id"] == [2, 3, 4, 5]
 
+
+def test_pag_splat_0307_resolves_cached_da3_checkpoint_when_available():
+    from pag_splat_0307.model import resolve_da3_checkpoint
+
+    resolved = resolve_da3_checkpoint("depth-anything/DA3-LARGE")
+
+    assert resolved is not None
+    assert "models--depth-anything--DA3-LARGE" in resolved or resolved == "depth-anything/DA3-LARGE"

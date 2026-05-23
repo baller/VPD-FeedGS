@@ -5,13 +5,13 @@ wdecay: 1e-5
 batch_size: 1
 num_steps: 500000
 stage1_ckpt: null
-restore_ckpt: null
+restore_ckpt: experiments/vpd_feedgs_0521/ckpt/iter40000.pth
 
 method:
   name: saw_splat
   use_sapd: true
-  use_bgl: false
-  use_wgs: false
+  use_bgl: true
+  use_wgs: true
 
 dataset:
   source_id: [0, 1]
@@ -21,18 +21,18 @@ dataset:
   use_depth_init: false
   use_local_data: true
   inverse_depth_init: 0.3
-  local_data_root: /data/sifang/GPS_plus_data/processed_data
-  train_data_root: /data/sifang/GPS_plus_data/processed_data/train
-  val_data_root: /data/sifang/GPS_plus_data/processed_data/val
+  local_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data
+  train_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  val_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/val
   bg_color: [0, 0, 0]
   znear: 0.01
   zfar: 100.0
   trans: [0.0, 0.0, 0.0]
   scale: 1.0
   multi_train_roots:
-    - /data/sifang/GPS_plus_data/processed_data/train
+    - /data/sifang/GPS_plus_data/hias_gps_plus_data/train
   multi_val_roots:
-    - /data/sifang/GPS_plus_data/processed_data/val
+    - /data/sifang/GPS_plus_data/hias_gps_plus_data/val
   multi_formats:
     - legacy
   target_hw: [1024, 1024]
@@ -76,17 +76,27 @@ sapd:
   lightglue_width_confidence: 0.99
 
 bgl:
-  delta_max: 0.10
+  delta_max: 0.30
+  delta_schedule:
+    enable_step: 5000
+    end_step: 15000
+    start_delta: 0.30
+    end_delta: 0.10
   use_prior_feature: true
   depth_norm: log
 
 wgs:
-  enabled: false
-  version: deterministic
+  enabled: true
+  version: soft
+  start_step: 20000
   split_ratio: 0.15
   max_children_per_parent: 1
   feature_weight: 0.5
-  depth_weight: 0.5
+  rgb_weight: 0.2
+  depth_weight: 0.3
+  reprojection_weight: 0.2
+  gamma_scale_strength: 0.25
+  gamma_opacity_strength: 0.20
   child_uv_radius: 0.5
   child_log_depth_delta: 0.05
   child_opacity_scale: 0.5
@@ -101,6 +111,7 @@ loss:
   scale_reg: 0.001
   opacity_reg: 0.001
   chamfer: 0.50
+  wgs_gamma: 0.001
 
 record:
   loss_freq: 50
@@ -139,17 +150,17 @@ staged_training:
         use_bgl: true
         use_wgs: false
       wgs_version: null
-    - name: stageC_wgs_det
+    - name: stageC_soft_wgs
       steps: 25000
       method:
         use_sapd: true
         use_bgl: true
         use_wgs: true
-      wgs_version: deterministic
-    - name: stageD_wgs_learned
+      wgs_version: soft
+    - name: stageD_soft_wgs_refine
       steps: 30000
       method:
         use_sapd: true
         use_bgl: true
         use_wgs: true
-      wgs_version: learned
+      wgs_version: soft

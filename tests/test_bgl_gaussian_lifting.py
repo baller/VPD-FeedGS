@@ -57,7 +57,7 @@ def test_bgl_gaussian_lifting_returns_parent_pack_with_bounded_depth():
     assert torch.allclose(result["left"]["d_final"], d_l * result["left"]["ratio"])
 
 
-def test_bgl_gaussian_lifting_keeps_direct_residual_path_available():
+def test_bgl_gaussian_lifting_keeps_pseudo_depth_when_bgl_disabled():
     from saw_splat.bgl.gaussian_lifting import BGLGaussianLifting
 
     head = BGLGaussianLifting(FakeGSRegresser(), use_bgl=False)
@@ -78,12 +78,25 @@ def test_bgl_gaussian_lifting_keeps_direct_residual_path_available():
         extr_r=extr,
     )
 
-    assert result["mode"] == "direct_depth_residual"
+    assert result["mode"] == "pseudo_depth"
     assert "delta" not in result["left"]
-    assert torch.all(result["left"]["d_final"] > 0)
+    assert torch.allclose(result["left"]["d_final"], d_l)
+    assert torch.allclose(result["right"]["d_final"], d_r)
+
+
+def test_bgl_gaussian_lifting_can_update_delta_max_schedule_value():
+    from saw_splat.bgl.gaussian_lifting import BGLGaussianLifting
+
+    head = BGLGaussianLifting(FakeGSRegresser(), use_bgl=True, delta_max=0.30)
+    assert head.delta_max == 0.30
+
+    head.set_delta_max(0.10)
+
+    assert head.delta_max == 0.10
 
 
 if __name__ == "__main__":
     test_bgl_gaussian_lifting_returns_parent_pack_with_bounded_depth()
-    test_bgl_gaussian_lifting_keeps_direct_residual_path_available()
+    test_bgl_gaussian_lifting_keeps_pseudo_depth_when_bgl_disabled()
+    test_bgl_gaussian_lifting_can_update_delta_max_schedule_value()
     print("bgl gaussian lifting tests ok")

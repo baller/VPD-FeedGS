@@ -21,6 +21,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from data.datasets import build_pag_dataset
+from saw_splat.bgl.bounded_residual import BGLDeltaSchedule
 from saw_splat.losses import anchor_chamfer_distance_loss, compute_total_loss
 from saw_splat.sapd.pipeline import SAPDPipeline
 from saw_splat.utils.visualization import compose_eval_panels
@@ -95,7 +96,13 @@ class VPDFeedGSTrainer:
             wgs_split_ratio=cfg.wgs.split_ratio,
             wgs_feature_weight=cfg.wgs.feature_weight,
             wgs_depth_weight=cfg.wgs.depth_weight,
+            wgs_rgb_weight=getattr(cfg.wgs, "rgb_weight", 0.0),
+            wgs_reprojection_weight=getattr(cfg.wgs, "reprojection_weight", 0.0),
+            wgs_gamma_scale_strength=getattr(cfg.wgs, "gamma_scale_strength", 0.25),
+            wgs_gamma_opacity_strength=getattr(cfg.wgs, "gamma_opacity_strength", 0.20),
         )
+        self.bgl_delta_schedule = BGLDeltaSchedule.from_config(getattr(cfg.bgl, "delta_schedule", None))
+        self.wgs_start_step = int(getattr(cfg.wgs, "start_step", 0))
 
         for name, count in self.model.count_parameters().items():
             logging.info("%s: %s", name, f"{count:,}")
@@ -180,6 +187,55 @@ class VPDFeedGSTrainer:
             inlier_mask=inlier_mask,
         )
 
+    @staticmethod
+    def _anchor_depth_from_sapd(data: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        sapd = data.get("sapd")
+        if not isinstance(sapd, dict) or sapd.get("source_l") != "sparse_anchor":
+            return None
+        tri = sapd.get("triangulation")
+        if not isinstance(tri, dict):
+            return None
+        uv_l = tri.get("uv_i")
+        z_l = tri.get("z_i")
+        if not isinstance(uv_l, torch.Tensor) or not isinstance(z_l, torch.Tensor):
+            return None
+
+        valid = torch.isfinite(uv_l).all(dim=1) & torch.isfinite(z_l) & (z_l > 1e-6)
+        fit_l = sapd.get("fit_l")
+        if isinstance(fit_l, dict) and isinstance(fit_l.get("inlier_mask"), torch.Tensor):
+            inliers = fit_l["inlier_mask"].to(device=valid.device, dtype=torch.bool)
+            if inliers.numel() == valid.numel():
+                valid = valid & inliers
+        if not bool(valid.any()):
+            return None
+        return data["final_depth_l"], uv_l[valid], z_l[valid]
+
+    @staticmethod
+    def _reprojection_depth_from_data(
+        data: dict,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        required = ["final_depth_l", "final_depth_r", "lmain", "rmain"]
+        if any(key not in data for key in required):
+            return None
+        lm = data["lmain"]
+        rm = data["rmain"]
+        if any(key not in lm for key in ["intr", "extr"]) or any(key not in rm for key in ["intr", "extr"]):
+            return None
+        return (
+            data["final_depth_l"],
+            data["final_depth_r"],
+            lm["intr"],
+            lm["extr"],
+            rm["intr"],
+            rm["extr"],
+        )
+
+    def _apply_step_schedules(self, step: int) -> None:
+        if self.bgl_delta_schedule is not None and hasattr(self.model, "bgl_lifting"):
+            self.model.bgl_lifting.set_delta_max(self.bgl_delta_schedule.value_at(step))
+        if hasattr(self.model, "set_wgs_runtime_enabled"):
+            self.model.set_wgs_runtime_enabled(step >= self.wgs_start_step)
+
     def fetch_data(self, phase: str) -> dict:
         if phase == "train":
             try:
@@ -202,6 +258,8 @@ class VPDFeedGSTrainer:
 
         for _ in tqdm(range(self.total_steps, self.cfg.num_steps)):
             self.optimizer.zero_grad()
+            step_for_schedule = self.total_steps
+            self._apply_step_schedules(step_for_schedule)
             data = self.fetch_data("train")
 
             with torch.autocast(device_type="cuda", enabled=pag_cfg.mixed_precision):
@@ -210,12 +268,16 @@ class VPDFeedGSTrainer:
                 render_novel = data["novel_view"]["img_pred"]
                 gt_novel = data["novel_view"]["img"]
                 lchamfer = self._anchor_chamfer_from_sapd(data)
+                anchor_depth = self._anchor_depth_from_sapd(data)
+                reprojection_depth = self._reprojection_depth_from_data(data)
                 loss, loss_metrics = compute_total_loss(
                     render_novel,
                     gt_novel,
                     scale_regular=data["novel_view"].get("scale_regular"),
                     opacity_regular=None,
                     delta=data.get("bgl", {}).get("delta_l"),
+                    anchor_depth=anchor_depth,
+                    reprojection_depth=reprojection_depth,
                     chamfer=lchamfer,
                     rgb_l1=loss_cfg.rgb_l1,
                     rgb_ssim=loss_cfg.rgb_ssim,
@@ -226,6 +288,13 @@ class VPDFeedGSTrainer:
                     opacity_weight=loss_cfg.opacity_reg,
                     chamfer_weight=loss_cfg.chamfer,
                 )
+                wgs_gamma_loss = loss.new_tensor(0.0)
+                if "wgs" in data and "gamma_sparsity" in data["wgs"]:
+                    gamma_sparsity = data["wgs"]["gamma_sparsity"]
+                    gamma_scale_reg = data["wgs"].get("gamma_scale_reg", loss.new_tensor(0.0))
+                    wgs_gamma_loss = gamma_sparsity + gamma_scale_reg
+                    loss = loss + float(getattr(loss_cfg, "wgs_gamma", 0.0)) * wgs_gamma_loss
+                loss_metrics["loss/wgs_gamma"] = float(wgs_gamma_loss.detach())
 
             self.scaler.scale(loss).backward()
             self.scaler.unscale_(self.optimizer)
@@ -247,6 +316,7 @@ class VPDFeedGSTrainer:
                 "loss/scale": loss_metrics["loss/scale"],
                 "loss/opacity": loss_metrics["loss/opacity"],
                 "loss/chamfer": loss_metrics["loss/chamfer"],
+                "loss/wgs_gamma": loss_metrics["loss/wgs_gamma"],
             })
 
             current_step = self.total_steps + 1
@@ -303,6 +373,11 @@ class VPDFeedGSTrainer:
                     )
                 if "bgl" in data:
                     self.logger.writer.add_scalar(
+                        "bgl/delta_max",
+                        float(data["bgl"].get("delta_max") or 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
                         "bgl/delta_abs_max",
                         data["bgl"]["delta_l"].detach().abs().max().item(),
                         current_step,
@@ -315,6 +390,15 @@ class VPDFeedGSTrainer:
                     self.logger.writer.add_scalar(
                         "bgl/ratio_max",
                         data["bgl"]["ratio_l"].detach().max().item(),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "bgl/tanh_saturation_ratio",
+                        float(
+                            data["bgl"].get("tanh_saturation_ratio", 0.0).detach().cpu()
+                            if isinstance(data["bgl"].get("tanh_saturation_ratio", 0.0), torch.Tensor)
+                            else data["bgl"].get("tanh_saturation_ratio", 0.0)
+                        ),
                         current_step,
                     )
                 if "wgs" in data:
@@ -336,6 +420,11 @@ class VPDFeedGSTrainer:
                     self.logger.writer.add_scalar(
                         "wgs/p_split_mean",
                         data["wgs"].get("p_split_mean", 0.0),
+                        current_step,
+                    )
+                    self.logger.writer.add_scalar(
+                        "wgs/gamma_mean",
+                        data["wgs"].get("gamma_mean", 0.0),
                         current_step,
                     )
             if current_step % self.cfg.record.eval_freq == 0:
@@ -361,6 +450,7 @@ class VPDFeedGSTrainer:
 
         for _ in range(self.len_val):
             data = self.fetch_data("val")
+            self._apply_step_schedules(self.total_steps)
             data = self.model(data, is_train=False)
             data = pts2render(data, bg_color=bg)
             render_novel = data["novel_view"]["img_pred"]
@@ -617,7 +707,7 @@ class VPDFeedGSTrainer:
         if "wgs" in data:
             wgs = data["wgs"]
             split_prior = wgs.get("split_prior")
-            split_mask = wgs.get("split_mask")
+            split_mask = wgs.get("split_mask", wgs.get("gamma"))
             child_opacity = wgs.get("child_opacity", data["lmain"]["opacity_maps"])
             child_scale = wgs.get("child_scale", data["lmain"]["scale_maps"])
             if split_prior is not None:
@@ -628,10 +718,15 @@ class VPDFeedGSTrainer:
                 split_mask_np = self._mask_to_color(split_mask.view(1, 1, height, width))
             else:
                 split_mask_np = np.ones((height, width, 3), dtype=np.uint8) * 255
+            reproj_np = self._diff_to_color(
+                wgs.get("reprojection_residual", torch.zeros(1, 1, height, width, device=render_novel.device)),
+                label="Reproj",
+            )
             save_cmp(
                 "cmp_wgs.jpg",
                 self._labeled(split_prior_np, "Split Prior"),
-                self._labeled(split_mask_np, f"Split Mask {wgs.get('split_ratio_actual', 0.0):.3f}"),
+                self._labeled(split_mask_np, f"Gamma/Mask {wgs.get('gamma_mean', wgs.get('split_ratio_actual', 0.0)):.3f}"),
+                self._labeled(reproj_np, "Reprojection Residual"),
                 self._labeled(self._opacity_to_color(child_opacity, height, width), "Child Opacity"),
                 self._labeled(self._depth_to_color(child_scale[:, :1], label="Child Scale"), "Child Scale"),
             )
@@ -683,7 +778,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use_sapd", action="store_true", help="Enable SAPD pseudo-depth path.")
     parser.add_argument("--use_bgl", action="store_true", help="Enable bounded Gaussian lifting residual.")
     parser.add_argument("--use_wgs", action="store_true", help="Enable WGS parent+child Gaussian path.")
-    parser.add_argument("--wgs_version", default=None, choices=["deterministic", "learned"])
+    parser.add_argument("--wgs_version", default=None, choices=["deterministic", "learned", "soft"])
     return parser.parse_args()
 
 
@@ -732,8 +827,31 @@ def main() -> None:
     torch.manual_seed(1314)
     np.random.seed(1314)
 
-    if getattr(cfg.method, "name", "") == "pag_splat_0307":
+    if getattr(cfg.method, "name", "") == "da3_direct":
+        from da3_direct.trainer import DA3DirectTrainer
+
+        trainer = DA3DirectTrainer(cfg)
+    elif getattr(cfg.method, "name", "") == "ffs_cags":
+        from ffs_cags.trainer import FFSCAGSTrainer
+
+        trainer = FFSCAGSTrainer(cfg)
+    elif getattr(cfg.method, "name", "") == "pag_splat_0307":
         from pag_splat_0307.trainer import PAGSplat0307Trainer
+        if not hasattr(cfg, "wgs"):
+            cfg.wgs = {
+                "version": "deterministic",
+                "split_ratio": 0.15,
+                "feature_weight": 0.4,
+                "depth_weight": 0.3,
+                "reprojection_weight": 0.3,
+                "child_uv_radius": 0.5,
+                "child_log_depth_delta": 0.05,
+                "child_opacity_scale": 0.5,
+                "budget_weight": 0.01,
+                "learned_start_step": 2000,
+                "learned_ramp_steps": 3000,
+                "budget_warmup_steps": 3000,
+            }
 
         trainer = PAGSplat0307Trainer(cfg)
     else:

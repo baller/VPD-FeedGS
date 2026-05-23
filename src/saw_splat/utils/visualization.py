@@ -130,6 +130,99 @@ def _mask_vector_to_image(mask: torch.Tensor, height: int, width: int) -> np.nda
     return cv2.resize(image, (width, height), interpolation=cv2.INTER_NEAREST)
 
 
+def _tensor_to_heatmap(value: torch.Tensor, height: int, width: int, label: str = "", cmap_name: str = "magma") -> np.ndarray:
+    if value.dim() == 4:
+        v = value[0, 0].float().detach().cpu().numpy()
+    elif value.dim() == 3:
+        v = value[0].float().detach().cpu().numpy()
+    elif value.dim() == 2:
+        v = value.float().detach().cpu().numpy()
+    else:
+        flat = value.float().detach().cpu().reshape(1, -1).numpy()
+        v = cv2.resize(flat, (width, height), interpolation=cv2.INTER_NEAREST)
+    v = cv2.resize(v, (width, height), interpolation=cv2.INTER_LINEAR)
+    finite = np.isfinite(v)
+    if not finite.any():
+        v_norm = np.zeros_like(v, dtype=np.float32)
+        v_min = v_max = 0.0
+    else:
+        v_min = float(np.nanmin(v[finite]))
+        v_max = float(np.nanmax(v[finite]))
+        v_norm = np.zeros_like(v, dtype=np.float32) if v_max - v_min < 1e-8 else (v - v_min) / (v_max - v_min)
+    image = (cm.get_cmap(cmap_name)(np.clip(v_norm, 0.0, 1.0))[:, :, :3] * 255).astype(np.uint8)
+    text = f"{label} {v_min:.3f}~{v_max:.3f}".strip()
+    return _labeled(image, text)
+
+
+def _fit_inlier_mask(sapd: dict, side: str, count: int, device) -> torch.Tensor:
+    fit_key = "fit_l" if side == "l" else "fit_r"
+    fit = sapd.get(fit_key)
+    if isinstance(fit, dict) and isinstance(fit.get("inlier_mask"), torch.Tensor):
+        mask = fit["inlier_mask"].detach().bool().to(device=device)
+        if mask.numel() == count:
+            return mask
+    return torch.ones(count, dtype=torch.bool, device=device)
+
+
+def _draw_sparse_points(
+    base: np.ndarray,
+    uv: torch.Tensor | None,
+    inliers: torch.Tensor | None,
+    label: str,
+    radius: int = 4,
+) -> np.ndarray:
+    image = base.copy()
+    if not isinstance(uv, torch.Tensor) or uv.numel() == 0:
+        return _labeled(image, f"{label}: no anchors")
+    uv_cpu = uv.detach().float().cpu()
+    if inliers is None:
+        inliers_cpu = torch.ones(uv_cpu.shape[0], dtype=torch.bool)
+    else:
+        inliers_cpu = inliers.detach().bool().cpu()
+        if inliers_cpu.numel() != uv_cpu.shape[0]:
+            inliers_cpu = torch.ones(uv_cpu.shape[0], dtype=torch.bool)
+    for point, keep in zip(uv_cpu, inliers_cpu):
+        x = int(round(float(point[0])))
+        y = int(round(float(point[1])))
+        color = (50, 230, 90) if bool(keep) else (235, 60, 50)
+        cv2.circle(image, (x, y), radius, color, thickness=2, lineType=cv2.LINE_AA)
+    text = f"{label}: {int(inliers_cpu.sum())}/{uv_cpu.shape[0]} inliers"
+    return _labeled(image, text)
+
+
+def _sparse_value_map(
+    uv: torch.Tensor | None,
+    values: torch.Tensor | None,
+    height: int,
+    width: int,
+    label: str,
+    cmap_name: str = "turbo",
+) -> np.ndarray:
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    if not isinstance(uv, torch.Tensor) or not isinstance(values, torch.Tensor) or uv.numel() == 0:
+        return _labeled(image, f"{label}: none")
+    uv_cpu = uv.detach().float().cpu()
+    values_cpu = values.detach().float().cpu().view(-1)
+    count = min(uv_cpu.shape[0], values_cpu.numel())
+    if count == 0:
+        return _labeled(image, f"{label}: none")
+    vals = values_cpu[:count].numpy()
+    v_min = float(np.nanmin(vals))
+    v_max = float(np.nanmax(vals))
+    norm = np.zeros_like(vals, dtype=np.float32) if v_max - v_min < 1e-8 else (vals - v_min) / (v_max - v_min)
+    colors = (cm.get_cmap(cmap_name)(np.clip(norm, 0.0, 1.0))[:, :3] * 255).astype(np.uint8)
+    for point, color in zip(uv_cpu[:count], colors):
+        x = int(round(float(point[0])))
+        y = int(round(float(point[1])))
+        if 0 <= x < width and 0 <= y < height:
+            cv2.circle(image, (x, y), 4, tuple(int(c) for c in color.tolist()), thickness=-1, lineType=cv2.LINE_AA)
+    return _labeled(image, f"{label} {v_min:.3f}~{v_max:.3f}")
+
+
+def _panel_row(*images: np.ndarray, height: int, width: int) -> np.ndarray:
+    return np.concatenate([_resize_to(image, height, width) for image in images], axis=1)
+
+
 def compose_eval_panels(data: dict, height: int, width: int) -> dict[str, np.ndarray]:
     render_novel = data["novel_view"]["img_pred"]
     gt_novel = data["novel_view"]["img"]
@@ -189,8 +282,41 @@ def compose_eval_panels(data: dict, height: int, width: int) -> dict[str, np.nda
             _labeled(inlier_l, "Inlier L"),
             _labeled(inlier_r, "Inlier R"),
         ], axis=1)
+
+        tri = sapd.get("triangulation", {}) if isinstance(sapd.get("triangulation"), dict) else {}
+        uv_l = tri.get("uv_i")
+        uv_r = tri.get("uv_j")
+        count_l = int(uv_l.shape[0]) if isinstance(uv_l, torch.Tensor) else 0
+        count_r = int(uv_r.shape[0]) if isinstance(uv_r, torch.Tensor) else 0
+        inlier_mask_l = _fit_inlier_mask(sapd, "l", count_l, uv_l.device if isinstance(uv_l, torch.Tensor) else lm["img"].device)
+        inlier_mask_r = _fit_inlier_mask(sapd, "r", count_r, uv_r.device if isinstance(uv_r, torch.Tensor) else rm["img"].device)
+        anchor_l = _draw_sparse_points(img_l_vis, uv_l, inlier_mask_l, "L sparse anchors")
+        anchor_r = _draw_sparse_points(img_r_vis, uv_r, inlier_mask_r, "R sparse anchors")
+        z_l = tri.get("z_i")
+        z_r = tri.get("z_j")
+        reproj_error = tri.get("reproj_error")
+        z_l_map = _sparse_value_map(uv_l, z_l, height, width, "L z_anchor")
+        z_r_map = _sparse_value_map(uv_r, z_r, height, width, "R z_anchor")
+        reproj_l_map = _sparse_value_map(uv_l, reproj_error, height, width, "reproj err L", cmap_name="hot")
+        reproj_r_map = _sparse_value_map(uv_r, reproj_error, height, width, "reproj err R", cmap_name="hot")
+        diag_sapd_anchors = _panel_row(anchor_l, anchor_r, z_l_map, z_r_map, reproj_l_map, reproj_r_map, height=height, width=width)
+
+        pseudo_delta_l = data.get("final_depth_l", sapd.get("d_pseudo_l", data["metric_depth_l"])) - sapd.get("d_pseudo_l", data["metric_depth_l"])
+        pseudo_delta_r = data.get("final_depth_r", sapd.get("d_pseudo_r", data["metric_depth_r"])) - sapd.get("d_pseudo_r", data["metric_depth_r"])
+        diag_sapd_depth = _panel_row(
+            _depth_to_color(sapd.get("d_pseudo_l", data["metric_depth_l"]), label="pseudo_L"),
+            _depth_to_color(data.get("final_depth_l", sapd.get("d_pseudo_l", data["metric_depth_l"])), label="final_L"),
+            _diff_to_color(pseudo_delta_l, label="final-pseudo L"),
+            _depth_to_color(sapd.get("d_pseudo_r", data["metric_depth_r"]), label="pseudo_R"),
+            _depth_to_color(data.get("final_depth_r", sapd.get("d_pseudo_r", data["metric_depth_r"])), label="final_R"),
+            _diff_to_color(pseudo_delta_r, label="final-pseudo R"),
+            height=height,
+            width=width,
+        )
     else:
         cmp_sapd = np.ones((height, width, 3), dtype=np.uint8) * 255
+        diag_sapd_anchors = cmp_sapd
+        diag_sapd_depth = cmp_sapd
 
     if "bgl" in data:
         bgl = data["bgl"]
@@ -214,36 +340,92 @@ def compose_eval_panels(data: dict, height: int, width: int) -> dict[str, np.nda
             _labeled(final_l, "Final L"),
             _labeled(final_r, "Final R"),
         ], axis=1)
+        raw_l = bgl.get("raw_delta_l", torch.zeros_like(data["final_depth_l"]))
+        raw_r = bgl.get("raw_delta_r", torch.zeros_like(data["final_depth_r"]))
+        sat_l = (torch.tanh(raw_l).abs() > 0.98).float()
+        sat_r = (torch.tanh(raw_r).abs() > 0.98).float()
+        diag_bgl_effect = _panel_row(
+            _tensor_to_heatmap(raw_l, height, width, "raw_delta_L", "coolwarm"),
+            _tensor_to_heatmap(raw_r, height, width, "raw_delta_R", "coolwarm"),
+            _tensor_to_heatmap(bgl.get("delta_l", torch.zeros_like(data["final_depth_l"])), height, width, "bounded_delta_L", "coolwarm"),
+            _tensor_to_heatmap(bgl.get("delta_r", torch.zeros_like(data["final_depth_r"])), height, width, "bounded_delta_R", "coolwarm"),
+            _tensor_to_heatmap(bgl.get("ratio_l", torch.ones_like(data["final_depth_l"])), height, width, "ratio_L", "viridis"),
+            _tensor_to_heatmap(bgl.get("ratio_r", torch.ones_like(data["final_depth_r"])), height, width, "ratio_R", "viridis"),
+            _labeled(_mask_to_color(sat_l), f"sat_L {float(sat_l.mean()):.3f}"),
+            _labeled(_mask_to_color(sat_r), f"sat_R {float(sat_r.mean()):.3f}"),
+            height=height,
+            width=width,
+        )
     else:
         cmp_bgl = np.ones((height, width, 3), dtype=np.uint8) * 255
+        diag_bgl_effect = cmp_bgl
 
     if "wgs" in data:
         wgs = data["wgs"]
         split_prior = _split_prior_to_mask(wgs.get("split_prior", torch.zeros(1, 1, height, width)))
-        split_mask = wgs.get("split_mask")
+        split_mask = wgs.get("split_mask", wgs.get("gamma"))
         if isinstance(split_mask, torch.Tensor):
-            split_mask_np = _row_mask_to_color(split_mask)
+            split_mask_np = _mask_vector_to_image(split_mask, height, width)
         else:
-            split_mask_np = np.zeros((1, width, 3), dtype=np.uint8)
+            split_mask_np = np.zeros((height, width, 3), dtype=np.uint8)
         child_opacity = _opacity_to_color(wgs.get("child_opacity", lm["opacity_maps"]), height, width)
         child_scale = _value_to_color(wgs.get("child_scale", lm["opacity_maps"][:, :1]), height, width, label="child_scale")
+        reproj = _value_to_color(wgs.get("reprojection_residual", torch.zeros(1, 1, height, width)), height, width, label="reproj")
         split_prior_np = cv2.resize(split_prior[0, 0], (width, height), interpolation=cv2.INTER_LINEAR)
         split_prior_np = (cm.magma(split_prior_np)[:, :, :3] * 255).astype(np.uint8)
         split_mask_np = cv2.resize(split_mask_np, (width, height), interpolation=cv2.INTER_NEAREST)
         child_opacity = _resize_to(child_opacity, height, width)
         child_scale = _resize_to(child_scale, height, width)
+        reproj = _resize_to(reproj, height, width)
         cmp_wgs = np.concatenate([
             _labeled(split_prior_np, "Split Prior"),
-            _labeled(split_mask_np, "Split Mask"),
+            _labeled(split_mask_np, "Gamma/Mask"),
+            _labeled(reproj, "Reprojection Residual"),
             _labeled(child_opacity, "Child Opacity"),
             _labeled(child_scale, "Child Scale"),
         ], axis=1)
+
+        components = wgs.get("split_components", {})
+        if not isinstance(components, dict):
+            components = {}
+        gamma = wgs.get("gamma", split_mask if isinstance(split_mask, torch.Tensor) else torch.zeros(1, 1, height, width))
+        diag_wgs_components = _panel_row(
+            _tensor_to_heatmap(wgs.get("split_prior", torch.zeros(1, 1, height, width)), height, width, "split_prior", "magma"),
+            _tensor_to_heatmap(components.get("feature", torch.zeros(1, 1, height, width)), height, width, "DA3 wavelet", "magma"),
+            _tensor_to_heatmap(components.get("rgb", torch.zeros(1, 1, height, width)), height, width, "RGB Haar", "magma"),
+            _tensor_to_heatmap(components.get("depth_gradient", torch.zeros(1, 1, height, width)), height, width, "log depth grad", "magma"),
+            _tensor_to_heatmap(components.get("reprojection", torch.zeros(1, 1, height, width)), height, width, "reprojection", "magma"),
+            _tensor_to_heatmap(gamma, height, width, "gamma", "viridis"),
+            height=height,
+            width=width,
+        )
+        parent_scale = lm.get("scale_maps", torch.ones_like(wgs.get("child_scale", torch.ones(1, 3, height, width))))
+        parent_opacity = lm.get("opacity_maps", torch.ones_like(wgs.get("child_opacity", torch.ones(1, 1, height, width))))
+        scale_ratio = wgs.get("child_scale", parent_scale)[:, :1] / parent_scale[:, :1].clamp_min(1e-8)
+        opacity_delta = wgs.get("child_opacity", parent_opacity) - parent_opacity
+        diag_wgs_effect = _panel_row(
+            _tensor_to_heatmap(gamma, height, width, "gamma", "viridis"),
+            _tensor_to_heatmap(scale_ratio, height, width, "scale ratio", "viridis"),
+            _tensor_to_heatmap(opacity_delta, height, width, "opacity delta", "coolwarm"),
+            _tensor_to_heatmap(wgs.get("child_scale", parent_scale)[:, :1], height, width, "mod scale", "viridis"),
+            _tensor_to_heatmap(wgs.get("child_opacity", parent_opacity), height, width, "mod opacity", "viridis"),
+            _tensor_to_heatmap(wgs.get("reprojection_residual", torch.zeros(1, 1, height, width)), height, width, "reproj residual", "hot"),
+            height=height,
+            width=width,
+        )
     else:
         cmp_wgs = np.ones((height, width, 3), dtype=np.uint8) * 255
+        diag_wgs_components = cmp_wgs
+        diag_wgs_effect = cmp_wgs
 
     return {
         "overview": overview,
         "cmp_sapd": cmp_sapd,
         "cmp_bgl": cmp_bgl,
         "cmp_wgs": cmp_wgs,
+        "diag_sapd_anchors": diag_sapd_anchors,
+        "diag_sapd_depth": diag_sapd_depth,
+        "diag_bgl_effect": diag_bgl_effect,
+        "diag_wgs_components": diag_wgs_components,
+        "diag_wgs_effect": diag_wgs_effect,
     }

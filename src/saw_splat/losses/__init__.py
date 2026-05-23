@@ -10,7 +10,7 @@ from .regularization import (
     bounded_delta_regularization,
     chamfer_distance_loss,
 )
-from .reprojection import reprojection_depth_consistency
+from .reprojection import reprojection_depth_consistency, reprojection_residual_map
 from .sparse_anchor import sparse_anchor_depth_loss
 
 __all__ = [
@@ -19,6 +19,7 @@ __all__ = [
     "chamfer_distance_loss",
     "photometric_loss",
     "reprojection_depth_consistency",
+    "reprojection_residual_map",
     "sparse_anchor_depth_loss",
     "compute_total_loss",
 ]

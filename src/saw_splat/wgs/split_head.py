@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -38,8 +39,70 @@ class SplitHead(nn.Module):
         return torch.sigmoid(logits)
 
 
+class SoftWGSModulator(nn.Module):
+    """Continuous WGS path: use gamma to modulate parent Gaussian detail."""
+
+    def __init__(
+        self,
+        gamma_scale_strength: float = 0.25,
+        gamma_opacity_strength: float = 0.20,
+    ) -> None:
+        super().__init__()
+        self.gamma_scale_strength = float(gamma_scale_strength)
+        self.gamma_opacity_strength = float(gamma_opacity_strength)
+
+    def forward(
+        self,
+        split_prior: torch.Tensor,
+        scale: torch.Tensor,
+        opacity: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        if split_prior.dim() != 4 or split_prior.shape[1] != 1:
+            raise ValueError(f"expected split_prior [B,1,H,W], got {tuple(split_prior.shape)}")
+        height, width = scale.shape[-2:]
+        gamma = split_prior.clamp(0.0, 1.0)
+        if gamma.shape[-2:] != (height, width):
+            gamma = torch.nn.functional.interpolate(gamma, size=(height, width), mode="bilinear", align_corners=False)
+        gamma = gamma.clamp(0.0, 1.0)
+
+        opacity_gamma = gamma
+        if opacity_gamma.shape[-2:] != opacity.shape[-2:]:
+            opacity_gamma = torch.nn.functional.interpolate(
+                opacity_gamma,
+                size=opacity.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+        modulated_scale = scale * (1.0 - self.gamma_scale_strength * gamma)
+        modulated_opacity = (opacity * (1.0 + self.gamma_opacity_strength * opacity_gamma)).clamp(0.0, 1.0)
+        return {
+            "gamma": gamma,
+            "scale": modulated_scale.clamp_min(1e-8),
+            "opacity": modulated_opacity,
+        }
+
+
 def split_budget_loss(p_split: torch.Tensor, split_ratio: float) -> torch.Tensor:
     return torch.abs(p_split.mean() - float(split_ratio))
+
+
+@dataclass(frozen=True)
+class BudgetLossScheduler:
+    target_weight: float = 0.01
+    warmup_steps: int = 0
+    ramp_steps: int = 0
+
+    def weight_at(self, step: int | None) -> float:
+        step_i = 0 if step is None else max(int(step), 0)
+        if step_i < int(self.warmup_steps):
+            return 0.0
+        if self.ramp_steps <= 0:
+            return float(self.target_weight)
+        progress = (step_i - int(self.warmup_steps)) / max(float(self.ramp_steps), 1.0)
+        return float(self.target_weight) * max(0.0, min(progress, 1.0))
+
+    def loss(self, loss_value: torch.Tensor, step: int | None) -> torch.Tensor:
+        return loss_value * self.weight_at(step)
 
 
 def topk_split_mask(p_split: torch.Tensor, split_ratio: float, min_children: int = 1) -> torch.Tensor:

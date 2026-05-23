@@ -50,22 +50,41 @@ def _make_data():
             "source_r": "raw_da3",
             "raw_da3_ratio": 0.5,
             "mean_inlier_ratio": 0.75,
+            "match_count": 4,
+            "valid_tri_count": 3,
             "d_pseudo_l": depth.clone(),
             "d_pseudo_r": depth.clone(),
-            "fit_l": {"inlier_mask": torch.ones(64, dtype=torch.bool)},
-            "fit_r": {"inlier_mask": torch.zeros(64, dtype=torch.bool)},
+            "fit_l": {"inlier_mask": torch.tensor([True, True, False, True])},
+            "fit_r": {"inlier_mask": torch.tensor([True, False, False, True])},
+            "triangulation": {
+                "uv_i": torch.tensor([[1.0, 1.0], [3.0, 2.0], [5.0, 5.0], [6.0, 1.0]]),
+                "uv_j": torch.tensor([[1.5, 1.0], [3.5, 2.0], [5.5, 5.0], [6.5, 1.0]]),
+                "z_i": torch.tensor([1.0, 1.2, 1.5, 1.1]),
+                "z_j": torch.tensor([1.0, 1.1, 1.4, 1.1]),
+                "reproj_error": torch.tensor([0.2, 0.4, 4.0, 0.3]),
+            },
         },
         "bgl": {
+            "raw_delta_l": torch.zeros(1, 1, 8, 8) + 3.0,
+            "raw_delta_r": torch.zeros(1, 1, 8, 8) - 3.0,
             "delta_l": torch.zeros(1, 1, 8, 8) + 0.05,
             "delta_r": torch.zeros(1, 1, 8, 8) - 0.05,
             "ratio_l": torch.ones(1, 1, 8, 8) * 1.05,
             "ratio_r": torch.ones(1, 1, 8, 8) * 0.95,
+            "tanh_saturation_ratio": torch.tensor(0.25),
         },
         "wgs": {
             "split_prior": torch.ones(1, 1, 8, 8) * 0.6,
-            "split_mask": torch.tensor([[1, 0, 1, 0]]),
+            "gamma": torch.linspace(0.0, 1.0, steps=64).view(1, 1, 8, 8),
             "child_opacity": torch.ones(1, 1, 8, 8) * 0.2,
             "child_scale": torch.ones(1, 3, 8, 8) * 0.005,
+            "reprojection_residual": torch.ones(1, 1, 8, 8) * 0.1,
+            "split_components": {
+                "feature": torch.ones(1, 1, 8, 8) * 0.2,
+                "rgb": torch.ones(1, 1, 8, 8) * 0.3,
+                "depth_gradient": torch.ones(1, 1, 8, 8) * 0.4,
+                "reprojection": torch.ones(1, 1, 8, 8) * 0.5,
+            },
         },
         "cam_id_l": 0,
         "cam_id_r": 1,
@@ -83,6 +102,11 @@ def test_compose_eval_panels_returns_expected_keys():
     assert "cmp_sapd" in panels
     assert "cmp_bgl" in panels
     assert "cmp_wgs" in panels
+    assert "diag_sapd_anchors" in panels
+    assert "diag_sapd_depth" in panels
+    assert "diag_bgl_effect" in panels
+    assert "diag_wgs_components" in panels
+    assert "diag_wgs_effect" in panels
     for image in panels.values():
         assert isinstance(image, np.ndarray)
         assert image.ndim == 3

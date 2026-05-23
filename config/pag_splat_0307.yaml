@@ -5,7 +5,7 @@ wdecay: 1e-5
 batch_size: 1
 num_steps: 100000
 stage1_ckpt: null
-restore_ckpt: /data/sifang/GPS_plus/experiments_old/pag_splat_vis_0307(good)/ckpt/iter60000.pth
+restore_ckpt: null
 
 method:
   name: pag_splat_0307
@@ -62,3 +62,16 @@ record:
   loss_freq: 50
   eval_freq: 500
 
+wgs:
+  version: deterministic
+  split_ratio: 0.15
+  feature_weight: 0.4
+  depth_weight: 0.3
+  reprojection_weight: 0.3
+  child_uv_radius: 0.5
+  child_log_depth_delta: 0.05
+  child_opacity_scale: 0.5
+  budget_weight: 0.01
+  learned_start_step: 2000
+  learned_ramp_steps: 3000
+  budget_warmup_steps: 3000

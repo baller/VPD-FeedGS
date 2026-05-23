@@ -1,0 +1,64 @@
+name: ffs_cags
+
+lr: 0.0001
+wdecay: 1e-5
+batch_size: 1
+num_steps: 100000
+stage1_ckpt: null
+restore_ckpt: null
+
+method:
+  name: ffs_cags
+
+dataset:
+  source_id: [0, 1]
+  train_novel_id: [2, 3, 4, 5]
+  val_novel_id: [2, 3]
+  use_hr_img: false
+  use_depth_init: true
+  use_local_data: true
+  local_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data
+  train_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  val_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  bg_color: [0, 0, 0]
+  zfar: 100.0
+  znear: 0.01
+  trans: [0.0, 0.0, 0.0]
+  scale: 1.0
+  inverse_depth_init: 0.3
+
+ffs:
+  ffs_root: /data/sifang/Fast-FoundationStereo
+  model_path: /data/sifang/Fast-FoundationStereo/weights/23-36-37/model_best_bp2_serialize.pth
+  valid_iters: 8
+  max_disp: 320
+
+ffs_cags:
+  adapt_channels: 96
+  use_context: true
+  use_gru: true
+  confidence_mode: learned
+  head_dim: 64
+  split_hidden: 32
+  confidence_alpha: 0.3
+  confidence_beta: 0.3
+  max_scale: 0.003
+  k_max: 4
+  max_pos_offset: 0.002
+  sparsity_weight: 0.01
+  min_opacity: 0.01
+  use_mask: true
+  mixed_precision: false
+  num_workers: 4
+
+record:
+  ckpt_path: null
+  show_path: null
+  logs_path: null
+  file_path: null
+  save_iter: 10000
+  loss_freq: 100
+  eval_freq: 500
+
+pagsplat:
+  mixed_precision: false

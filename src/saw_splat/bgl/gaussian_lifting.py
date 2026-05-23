@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from .bounded_residual import BoundedLogDepthResidual
@@ -48,7 +47,20 @@ class BGLGaussianLifting(nn.Module):
 
     @property
     def mode(self) -> str:
-        return "bounded_log" if self.residual is not None else "direct_depth_residual"
+        if self.residual is None:
+            return "pseudo_depth"
+        if self.residual.delta_max <= 0:
+            return "scheduled_off"
+        return "bounded_log"
+
+    @property
+    def delta_max(self) -> float | None:
+        return self.residual.delta_max if self.residual is not None else None
+
+    def set_delta_max(self, delta_max: float) -> None:
+        if self.residual is None:
+            return
+        self.residual.delta_max = float(max(delta_max, 0.0))
 
     def forward(
         self,
@@ -106,8 +118,15 @@ class BGLGaussianLifting(nn.Module):
 
     def _apply_residual(self, d_pseudo: torch.Tensor, raw_delta: torch.Tensor) -> dict:
         if self.residual is not None:
+            if self.residual.delta_max <= 0:
+                return {
+                    "d_final": d_pseudo,
+                    "delta": torch.zeros_like(raw_delta),
+                    "ratio": torch.ones_like(d_pseudo),
+                    "raw_delta": raw_delta,
+                }
             return self.residual(d_pseudo, raw_delta)
         return {
-            "d_final": F.softplus(d_pseudo + raw_delta) + self.direct_eps,
+            "d_final": d_pseudo,
             "raw_delta": raw_delta,
         }

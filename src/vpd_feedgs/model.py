@@ -23,11 +23,13 @@ from saw_splat.render import concat_children, pack_parent_gaussians
 from saw_splat.sapd.pipeline import SAPDPipeline
 from saw_splat.wgs import (
     ConstrainedChildGenerator,
+    SoftWGSModulator,
     SplitHead,
-    dual_domain_split_prior,
+    fused_split_prior,
     split_budget_loss,
     topk_split_mask,
 )
+from saw_splat.losses.reprojection import reprojection_residual_map
 
 from .prior_extractor import MonoPriorExtractor
 from .scale_align import ScaleAlignmentMLP
@@ -100,6 +102,10 @@ class PAGSplat(nn.Module):
         wgs_split_ratio: float = 0.15,
         wgs_feature_weight: float = 0.5,
         wgs_depth_weight: float = 0.5,
+        wgs_rgb_weight: float = 0.0,
+        wgs_reprojection_weight: float = 0.0,
+        wgs_gamma_scale_strength: float = 0.25,
+        wgs_gamma_opacity_strength: float = 0.20,
     ) -> None:
         super().__init__()
 
@@ -139,12 +145,22 @@ class PAGSplat(nn.Module):
             delta_max=bgl_delta_max,
         )
         self.use_wgs = bool(use_wgs)
+        self.wgs_runtime_enabled = bool(use_wgs)
         self.wgs_version = str(wgs_version)
         self.wgs_split_ratio = float(wgs_split_ratio)
         self.wgs_feature_weight = float(wgs_feature_weight)
         self.wgs_depth_weight = float(wgs_depth_weight)
+        self.wgs_rgb_weight = float(wgs_rgb_weight)
+        self.wgs_reprojection_weight = float(wgs_reprojection_weight)
         self.wgs_split_head = SplitHead(parent_feat_channels=feat_channels)
         self.wgs_child_generator = ConstrainedChildGenerator()
+        self.wgs_soft_modulator = SoftWGSModulator(
+            gamma_scale_strength=wgs_gamma_scale_strength,
+            gamma_opacity_strength=wgs_gamma_opacity_strength,
+        )
+
+    def set_wgs_runtime_enabled(self, enabled: bool) -> None:
+        self.wgs_runtime_enabled = bool(enabled)
 
     def _run_scale_align(
         self,
@@ -231,7 +247,7 @@ class PAGSplat(nn.Module):
         d_final1 = left_parent["d_final"]
         d_final2 = right_parent["d_final"]
 
-        if parent["mode"] == "bounded_log":
+        if "delta" in left_parent:
             data["bgl"] = {
                 "mode": parent["mode"],
                 "delta_max": parent["delta_max"],
@@ -241,6 +257,11 @@ class PAGSplat(nn.Module):
                 "delta_r": right_parent["delta"],
                 "ratio_l": left_parent["ratio"],
                 "ratio_r": right_parent["ratio"],
+                "tanh_saturation_ratio": 0.5
+                * (
+                    (torch.tanh(left_parent["raw_delta"]).abs() > 0.98).float().mean()
+                    + (torch.tanh(right_parent["raw_delta"]).abs() > 0.98).float().mean()
+                ),
             }
 
         for view_key, parent_view in [
@@ -273,26 +294,79 @@ class PAGSplat(nn.Module):
         data["log_scale_l"] = log_s1
         data["log_scale_r"] = log_s2
         data["novel_view"]["scale_regular"] = torch.mean(parent["lr"]["scale_maps"])
-        if self.use_wgs:
-            split_prior = dual_domain_split_prior(
+        if self.use_wgs and self.wgs_runtime_enabled:
+            reproj_l, _ = reprojection_residual_map(d_final1, d_final2, intr1, extr1, intr2, extr2)
+            split_prior, split_components = fused_split_prior(
                 f_mono1,
-                d_metric1,
+                d_final1,
+                rgb=(img1 * 0.5 + 0.5).clamp(0.0, 1.0),
+                reproj_residual=reproj_l,
                 feature_weight=self.wgs_feature_weight,
+                rgb_weight=self.wgs_rgb_weight,
                 depth_weight=self.wgs_depth_weight,
+                reprojection_weight=self.wgs_reprojection_weight,
+                return_components=True,
             )
-            if self.wgs_version == "learned":
-                depth_grad = dual_domain_split_prior(
-                    d_metric1,
-                    d_metric1,
-                    feature_weight=0.0,
-                    depth_weight=1.0,
+
+            if self.wgs_version == "soft":
+                reproj_r, _ = reprojection_residual_map(d_final2, d_final1, intr2, extr2, intr1, extr1)
+                split_prior_r, split_components_r = fused_split_prior(
+                    f_mono2,
+                    d_final2,
+                    rgb=(img2 * 0.5 + 0.5).clamp(0.0, 1.0),
+                    reproj_residual=reproj_r,
+                    feature_weight=self.wgs_feature_weight,
+                    rgb_weight=self.wgs_rgb_weight,
+                    depth_weight=self.wgs_depth_weight,
+                    reprojection_weight=self.wgs_reprojection_weight,
+                    return_components=True,
                 )
+                left_soft = self.wgs_soft_modulator(
+                    split_prior,
+                    data["lmain"]["scale_maps"],
+                    data["lmain"]["opacity_maps"],
+                )
+                right_soft = self.wgs_soft_modulator(
+                    split_prior_r,
+                    data["rmain"]["scale_maps"],
+                    data["rmain"]["opacity_maps"],
+                )
+                data["lmain"]["scale_maps"] = left_soft["scale"]
+                data["lmain"]["opacity_maps"] = left_soft["opacity"]
+                data["rmain"]["scale_maps"] = right_soft["scale"]
+                data["rmain"]["opacity_maps"] = right_soft["opacity"]
+                gamma = left_soft["gamma"]
+                data["wgs"] = {
+                    "split_prior": split_prior,
+                    "split_components": split_components,
+                    "split_components_r": split_components_r,
+                    "gamma": gamma,
+                    "gamma_r": right_soft["gamma"],
+                    "child_opacity": left_soft["opacity"],
+                    "child_scale": left_soft["scale"],
+                    "child_count": 0,
+                    "split_ratio_actual": 0.0,
+                    "parent_count": int(data["lmain"]["xyz"].shape[1] + data["rmain"]["xyz"].shape[1]),
+                    "version": self.wgs_version,
+                    "budget_loss": 0.0,
+                    "p_split_mean": float(gamma.detach().mean().cpu()),
+                    "gamma_mean": float(gamma.detach().mean().cpu()),
+                    "gamma_sparsity": gamma.mean(),
+                    "gamma_scale_reg": (gamma * data["lmain"]["scale_maps"].mean(dim=1, keepdim=True)).mean(),
+                    "reprojection_residual": reproj_l,
+                }
+                data["novel_view"]["scale_regular"] = 0.5 * (
+                    data["lmain"]["scale_maps"].mean() + data["rmain"]["scale_maps"].mean()
+                )
+                return data
+
+            if self.wgs_version == "learned":
                 p_split = self.wgs_split_head(
                     f_mono1,
                     split_prior,
                     data["lmain"]["opacity_maps"],
                     data["lmain"]["scale_maps"],
-                    depth_grad,
+                    split_components["depth_gradient"],
                 )
                 budget_loss = split_budget_loss(p_split, self.wgs_split_ratio)
             else:
@@ -426,6 +500,10 @@ def build_pag_splat(
     wgs_split_ratio: float = 0.15,
     wgs_feature_weight: float = 0.5,
     wgs_depth_weight: float = 0.5,
+    wgs_rgb_weight: float = 0.0,
+    wgs_reprojection_weight: float = 0.0,
+    wgs_gamma_scale_strength: float = 0.25,
+    wgs_gamma_opacity_strength: float = 0.20,
 ) -> PAGSplat:
     """
     构建简化版 PAGSplat 模型。
@@ -486,5 +564,9 @@ def build_pag_splat(
         wgs_split_ratio=wgs_split_ratio,
         wgs_feature_weight=wgs_feature_weight,
         wgs_depth_weight=wgs_depth_weight,
+        wgs_rgb_weight=wgs_rgb_weight,
+        wgs_reprojection_weight=wgs_reprojection_weight,
+        wgs_gamma_scale_strength=wgs_gamma_scale_strength,
+        wgs_gamma_opacity_strength=wgs_gamma_opacity_strength,
     ).to(device)
     return model

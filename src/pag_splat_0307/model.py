@@ -41,6 +41,7 @@ from .prior_extractor import MonoPriorExtractor
 from .scale_align import ScaleAlignmentMLP
 from .warping import SingleSurfaceWarping
 from .gaussian_decoder import GaussianDecoder
+from .wgs import PAGSplat0307WGS
 
 
 # ──────────────────────────────────────────────
@@ -201,6 +202,20 @@ class PAGSplat(nn.Module):
         t12_mode: str = "log_len",
         gru_iters: int = 3,
         gru_hidden_ch: int = 64,
+        use_wgs: bool = False,
+        wgs_version: str = "deterministic",
+        wgs_split_ratio: float = 0.15,
+        wgs_feature_weight: float = 0.5,
+        wgs_depth_weight: float = 0.5,
+        wgs_reprojection_weight: float = 0.2,
+        wgs_child_uv_radius: float = 0.5,
+        wgs_child_log_depth_delta: float = 0.05,
+        wgs_child_opacity_scale: float = 0.5,
+        wgs_min_opacity: float = 0.0,
+        wgs_learned_start_step: int = 0,
+        wgs_learned_ramp_steps: int = 0,
+        wgs_budget_weight: float = 0.01,
+        wgs_budget_warmup_steps: int = 0,
     ) -> None:
         super().__init__()
 
@@ -242,6 +257,23 @@ class PAGSplat(nn.Module):
             head_ch=head_ch,
             scale_max=scale_max,
         )
+        self.wgs = PAGSplat0307WGS(
+            enabled=use_wgs,
+            version=wgs_version,
+            split_ratio=wgs_split_ratio,
+            feature_weight=wgs_feature_weight,
+            depth_weight=wgs_depth_weight,
+            reprojection_weight=wgs_reprojection_weight,
+            child_uv_radius=wgs_child_uv_radius,
+            child_log_depth_delta=wgs_child_log_depth_delta,
+            child_opacity_scale=wgs_child_opacity_scale,
+            min_opacity=wgs_min_opacity,
+            parent_feat_channels=feat_channels,
+            learned_start_step=wgs_learned_start_step,
+            learned_ramp_steps=wgs_learned_ramp_steps,
+            budget_weight=wgs_budget_weight,
+            budget_warmup_steps=wgs_budget_warmup_steps,
+        )
 
     # ──────────────────────────────────────────
     #  完整前向传播
@@ -258,7 +290,7 @@ class PAGSplat(nn.Module):
         f_mono_self:  torch.Tensor,  # (B, C, Hf, Wf)
         f_mono_other: torch.Tensor,
         d_rel_self:   torch.Tensor,  # (B, 1, H, W)
-    ) -> Tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         对单个视图执行完整的深度估计 + 高斯解码。
 
@@ -268,6 +300,7 @@ class PAGSplat(nn.Module):
             d_metric:    (B, 1, H, W)
             valid_mask:  (B, 1, Hf, Wf)
             log_s:       (B,)
+            reproj_residual: (B, 1, Hf, Wf)
         """
         B, _, H, W = img_self.shape
         _, _, Hf, Wf = f_mono_self.shape
@@ -320,12 +353,23 @@ class PAGSplat(nn.Module):
         d_final = d_gru + gs_params["delta_depth"]
         d_final = F.softplus(d_final) + 1e-3
 
-        return gs_params, d_final, d_metric, valid_mask, log_s
+        if img_other_warped is None:
+            reproj_residual = torch.zeros(B, 1, Hf, Wf, device=img_self.device, dtype=img_self.dtype)
+        else:
+            img_self_feat = F.interpolate(
+                img_self, size=img_other_warped.shape[-2:], mode="bilinear", align_corners=False
+            )
+            reproj_residual = (img_self_feat - img_other_warped).abs().mean(dim=1, keepdim=True)
+            if valid_mask is not None:
+                reproj_residual = reproj_residual * valid_mask
+
+        return gs_params, d_final, d_metric, valid_mask, log_s, reproj_residual
 
     def forward(
         self,
         data: Dict,
         is_train: bool = True,
+        global_step: int | None = None,
     ) -> Dict:
         """
         主前向传播，兼容 GPS+ 数据字典格式。
@@ -365,7 +409,7 @@ class PAGSplat(nn.Module):
         # ═══════════════════════════════════════
         # 视图 1: 深度精化 + 高斯解码
         # ═══════════════════════════════════════
-        gs_params, d_final, d_metric1, valid_mask, log_s1 = self._run_one_view(
+        gs_params, d_final, d_metric1, valid_mask, log_s1, reproj_residual1 = self._run_one_view(
             img1, img2, intr1, intr2, extr1, extr2,
             f_mono1, f_mono2, d_rel1,
         )
@@ -384,7 +428,7 @@ class PAGSplat(nn.Module):
         # ═══════════════════════════════════════
         # 视图 2: 深度精化 + 高斯解码 (对称)
         # ═══════════════════════════════════════
-        gs_params2, d_final2, d_metric2, valid_mask2, log_s2 = self._run_one_view(
+        gs_params2, d_final2, d_metric2, valid_mask2, log_s2, reproj_residual2 = self._run_one_view(
             img2, img1, intr2, intr1, extr2, extr1,
             f_mono2, f_mono1, d_rel2,
         )
@@ -406,12 +450,25 @@ class PAGSplat(nn.Module):
         data["log_scale_r"]      = log_s2
         data["final_depth_l"]    = d_final
         data["final_depth_r"]    = d_final2
+        data["reproj_residual_l"] = reproj_residual1
+        data["reproj_residual_r"] = reproj_residual2
         data["rot_map_l"]        = gs_params["rot"]
         data["scale_map_l"]      = gs_params["scale"]
         data["rot_map_r"]        = gs_params2["rot"]
         data["scale_map_r"]      = gs_params2["scale"]
         data["xyz_map_l"]        = xyz1.reshape(B, H, W, 3)
         data["xyz_map_r"]        = xyz2.reshape(B, H, W, 3)
+
+        data = self.wgs(
+            data,
+            prior_feat_l=f_mono1,
+            d_metric_l=d_metric1,
+            d_final_l=d_final,
+            intr_l=intr1,
+            extr_l=extr1,
+            reproj_residual_l=reproj_residual1,
+            global_step=global_step,
+        )
 
         return data
 
@@ -430,6 +487,7 @@ class PAGSplat(nn.Module):
             "depth_gru":         count(self.depth_gru),
             "warping":           count(self.warping),      # 0 (纯几何)
             "gaussian_decoder":  count(self.gaussian_decoder),
+            "wgs":               count(self.wgs),
             "total_trainable":   count(self),
         }
 
@@ -489,7 +547,10 @@ def detect_t12_mode(ckpt_path: str | None) -> str:
         return "log_len"
     try:
         import torch as _torch
-        ckpt = _torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        try:
+            ckpt = _torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        except Exception:
+            ckpt = _torch.load(ckpt_path, map_location="cpu", weights_only=False)
         state = ckpt.get("network", ckpt)
         w = state.get("scale_align.mlp.0.weight")
         if w is not None:
@@ -500,6 +561,39 @@ def detect_t12_mode(ckpt_path: str | None) -> str:
     except Exception as e:
         print(f"[PAGSplat] checkpoint 检测失败 ({e})，使用默认 t12_mode='log_len'")
     return "log_len"
+
+
+def resolve_da3_checkpoint(da3_checkpoint: str | None) -> str | None:
+    if da3_checkpoint is None or os.path.exists(str(da3_checkpoint)):
+        return da3_checkpoint
+    if "/" not in str(da3_checkpoint):
+        return da3_checkpoint
+
+    cache_root = os.environ.get("HF_HOME")
+    if cache_root:
+        hub_root = os.path.join(cache_root, "hub")
+    else:
+        hub_root = os.path.expanduser("~/.cache/huggingface/hub")
+    candidates = [hub_root]
+    if hub_root != "/data/sifang/.cache/huggingface/hub":
+        candidates.append("/data/sifang/.cache/huggingface/hub")
+
+    model_dirname = "models--" + str(da3_checkpoint).replace("/", "--")
+    for root in candidates:
+        model_root = os.path.join(root, model_dirname)
+        refs_main = os.path.join(model_root, "refs", "main")
+        if not os.path.exists(refs_main):
+            continue
+        try:
+            with open(refs_main, "r", encoding="utf-8") as handle:
+                commit = handle.read().strip()
+        except OSError:
+            continue
+        snapshot = os.path.join(model_root, "snapshots", commit)
+        if os.path.exists(os.path.join(snapshot, "config.json")):
+            print(f"[PAGSplat] 使用本地 DA3 cache: {snapshot}")
+            return snapshot
+    return da3_checkpoint
 
 
 def build_pag_splat(
@@ -518,6 +612,20 @@ def build_pag_splat(
     t12_mode: str | None = None,
     gru_iters: int = 3,
     gru_hidden_ch: int = 64,
+    use_wgs: bool = False,
+    wgs_version: str = "deterministic",
+    wgs_split_ratio: float = 0.15,
+    wgs_feature_weight: float = 0.5,
+    wgs_depth_weight: float = 0.5,
+    wgs_reprojection_weight: float = 0.2,
+    wgs_child_uv_radius: float = 0.5,
+    wgs_child_log_depth_delta: float = 0.05,
+    wgs_child_opacity_scale: float = 0.5,
+    wgs_min_opacity: float = 0.0,
+    wgs_learned_start_step: int = 0,
+    wgs_learned_ramp_steps: int = 0,
+    wgs_budget_weight: float = 0.01,
+    wgs_budget_warmup_steps: int = 0,
 ) -> PAGSplat:
     """
     构建 PAGSplat 模型，可选从 HuggingFace Hub 或本地路径加载 DA3。
@@ -556,6 +664,7 @@ def build_pag_splat(
             "请将 /data/sifang/Depth-Anything-3/src 加入 PYTHONPATH。"
         )
 
+    da3_checkpoint = resolve_da3_checkpoint(da3_checkpoint)
     if da3_checkpoint is not None:
         da3_api = DepthAnything3.from_pretrained(da3_checkpoint)
     else:
@@ -589,6 +698,20 @@ def build_pag_splat(
         t12_mode=t12_mode,
         gru_iters=gru_iters,
         gru_hidden_ch=gru_hidden_ch,
+        use_wgs=use_wgs,
+        wgs_version=wgs_version,
+        wgs_split_ratio=wgs_split_ratio,
+        wgs_feature_weight=wgs_feature_weight,
+        wgs_depth_weight=wgs_depth_weight,
+        wgs_reprojection_weight=wgs_reprojection_weight,
+        wgs_child_uv_radius=wgs_child_uv_radius,
+        wgs_child_log_depth_delta=wgs_child_log_depth_delta,
+        wgs_child_opacity_scale=wgs_child_opacity_scale,
+        wgs_min_opacity=wgs_min_opacity,
+        wgs_learned_start_step=wgs_learned_start_step,
+        wgs_learned_ramp_steps=wgs_learned_ramp_steps,
+        wgs_budget_weight=wgs_budget_weight,
+        wgs_budget_warmup_steps=wgs_budget_warmup_steps,
     ).to(device)
 
     return model

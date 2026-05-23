@@ -81,6 +81,8 @@ def file_backup(exp_path, cfg, train_script):
         "src/train.py",
         "src/vpd_feedgs",
         "src/pag_splat_0307",
+        "src/ffs_cags",
+        "src/da3_direct",
         "src/saw_splat",
         "src/third_party/gaussian_renderer",
         "data",

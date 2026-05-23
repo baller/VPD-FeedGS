@@ -13,6 +13,7 @@ from .prior_extractor import MonoPriorExtractor
 from .scale_align import ScaleAlignmentMLP
 from .warping import SingleSurfaceWarping
 from .gaussian_decoder import GaussianDecoder
+from .wgs import PAGSplat0307WGS
 
 __all__ = [
     "PAGSplat",
@@ -21,4 +22,5 @@ __all__ = [
     "ScaleAlignmentMLP",
     "SingleSurfaceWarping",
     "GaussianDecoder",
+    "PAGSplat0307WGS",
 ]

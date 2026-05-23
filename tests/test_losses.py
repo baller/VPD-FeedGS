@@ -146,6 +146,40 @@ def test_compute_total_loss_aggregates_expected_metrics():
     assert metrics["loss/scale"] == float(scale.detach())
 
 
+def test_trainer_builds_anchor_and_reprojection_loss_inputs_from_sapd_data():
+    from train import VPDFeedGSTrainer
+
+    depth_l = torch.ones(1, 1, 4, 4) * 2.0
+    depth_r = torch.ones(1, 1, 4, 4) * 3.0
+    intr = torch.eye(3).unsqueeze(0)
+    extr = torch.eye(4)[:3].unsqueeze(0)
+    data = {
+        "final_depth_l": depth_l,
+        "final_depth_r": depth_r,
+        "lmain": {"intr": intr, "extr": extr},
+        "rmain": {"intr": intr, "extr": extr},
+        "sapd": {
+            "source_l": "sparse_anchor",
+            "triangulation": {
+                "uv_i": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
+                "z_i": torch.tensor([2.0, 100.0]),
+            },
+            "fit_l": {"inlier_mask": torch.tensor([True, False])},
+        },
+    }
+
+    anchor_depth = VPDFeedGSTrainer._anchor_depth_from_sapd(data)
+    reprojection_depth = VPDFeedGSTrainer._reprojection_depth_from_data(data)
+
+    assert anchor_depth is not None
+    assert torch.allclose(anchor_depth[0], depth_l)
+    assert anchor_depth[1].shape == (1, 2)
+    assert torch.allclose(anchor_depth[2], torch.tensor([2.0]))
+    assert reprojection_depth is not None
+    assert reprojection_depth[0] is depth_l
+    assert reprojection_depth[1] is depth_r
+
+
 if __name__ == "__main__":
     test_photometric_loss_returns_weighted_components()
     test_bounded_delta_regularization_and_chamfer_are_finite()
@@ -153,4 +187,5 @@ if __name__ == "__main__":
     test_sparse_anchor_depth_loss_matches_log_depth_at_uv()
     test_reprojection_depth_consistency_is_zero_for_identical_cameras()
     test_compute_total_loss_aggregates_expected_metrics()
+    test_trainer_builds_anchor_and_reprojection_loss_inputs_from_sapd_data()
     print("loss tests ok")

@@ -47,6 +47,20 @@ def pag_pts2render(
     render_list = []
 
     for i in range(bs):
+        if "gaussian_pack" in data.get("novel_view", {}):
+            pack = data["novel_view"]["gaussian_pack"]
+            rendered = render(
+                data, i,
+                pack["xyz"][i],
+                pack["rgb"][i],
+                pack["rotation"][i],
+                pack["scale"][i],
+                pack["opacity"][i],
+                bg_color=bg_color,
+            )
+            render_list.append(rendered.unsqueeze(0))
+            continue
+
         pts_xyz_all, pts_rgb_all, pts_rot_all, pts_scale_all, pts_opa_all = (
             [], [], [], [], []
         )

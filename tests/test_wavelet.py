@@ -56,8 +56,60 @@ def test_dual_domain_split_prior_blends_feature_and_depth_energy():
     assert split_prior[..., 7:9].mean() > split_prior[..., :4].mean()
 
 
+def test_fused_split_prior_uses_reprojection_residual_signal():
+    from saw_splat.wgs.split_prior import fused_split_prior
+
+    prior_feat = torch.zeros(1, 4, 16, 16)
+    d_pseudo = torch.ones(1, 1, 16, 16)
+    reproj_residual = torch.zeros(1, 1, 8, 8)
+    reproj_residual[:, :, :, 3:5] = 2.0
+
+    split_prior, components = fused_split_prior(
+        prior_feat,
+        d_pseudo,
+        reproj_residual=reproj_residual,
+        feature_weight=0.0,
+        depth_weight=0.0,
+        reprojection_weight=1.0,
+        return_components=True,
+    )
+
+    assert split_prior.shape == (1, 1, 16, 16)
+    assert components["feature"].shape == (1, 1, 16, 16)
+    assert components["rgb"].shape == (1, 1, 16, 16)
+    assert components["depth_gradient"].shape == (1, 1, 16, 16)
+    assert components["reprojection"].shape == (1, 1, 16, 16)
+    assert split_prior[..., 6:10].mean() > split_prior[..., :3].mean()
+
+
+def test_fused_split_prior_uses_rgb_high_frequency_component():
+    from saw_splat.wgs.split_prior import fused_split_prior
+
+    prior_feat = torch.zeros(1, 4, 16, 16)
+    d_pseudo = torch.ones(1, 1, 16, 16)
+    rgb = torch.zeros(1, 3, 16, 16)
+    rgb[:, :, 4:12, 4:12] = 1.0
+
+    split_prior, components = fused_split_prior(
+        prior_feat,
+        d_pseudo,
+        rgb=rgb,
+        feature_weight=0.0,
+        rgb_weight=1.0,
+        depth_weight=0.0,
+        reprojection_weight=0.0,
+        return_components=True,
+    )
+
+    assert set(components) == {"feature", "rgb", "depth_gradient", "reprojection"}
+    assert split_prior.shape == (1, 1, 16, 16)
+    assert split_prior[..., 4:12, 4:12].mean() > split_prior[..., :2, :2].mean()
+
+
 if __name__ == "__main__":
     test_haar_dwt_preserves_shape_and_separates_constant_component()
     test_wavelet_energy_high_on_edge_and_normalized()
     test_dual_domain_split_prior_blends_feature_and_depth_energy()
+    test_fused_split_prior_uses_reprojection_residual_signal()
+    test_fused_split_prior_uses_rgb_high_frequency_component()
     print("wavelet tests ok")

@@ -359,6 +359,20 @@ class PAGSplat0307Trainer:
             ckpt_path=_ckpt_for_detect,
             gru_iters=getattr(pag_cfg, "gru_iters", 3),
             gru_hidden_ch=getattr(pag_cfg, "gru_hidden_ch", 64),
+            use_wgs=bool(getattr(getattr(cfg, "method", {}), "use_wgs", False)),
+            wgs_version=getattr(getattr(cfg, "wgs", {}), "version", "deterministic"),
+            wgs_split_ratio=getattr(getattr(cfg, "wgs", {}), "split_ratio", 0.15),
+            wgs_feature_weight=getattr(getattr(cfg, "wgs", {}), "feature_weight", 0.5),
+            wgs_depth_weight=getattr(getattr(cfg, "wgs", {}), "depth_weight", 0.5),
+            wgs_reprojection_weight=getattr(getattr(cfg, "wgs", {}), "reprojection_weight", 0.2),
+            wgs_child_uv_radius=getattr(getattr(cfg, "wgs", {}), "child_uv_radius", 0.5),
+            wgs_child_log_depth_delta=getattr(getattr(cfg, "wgs", {}), "child_log_depth_delta", 0.05),
+            wgs_child_opacity_scale=getattr(getattr(cfg, "wgs", {}), "child_opacity_scale", 0.5),
+            wgs_min_opacity=pag_cfg.min_opacity,
+            wgs_learned_start_step=getattr(getattr(cfg, "wgs", {}), "learned_start_step", 0),
+            wgs_learned_ramp_steps=getattr(getattr(cfg, "wgs", {}), "learned_ramp_steps", 0),
+            wgs_budget_weight=getattr(getattr(cfg, "wgs", {}), "budget_weight", 0.01),
+            wgs_budget_warmup_steps=getattr(getattr(cfg, "wgs", {}), "budget_warmup_steps", 0),
         )
         logging.info("模型构建完成")
 
@@ -437,7 +451,7 @@ class PAGSplat0307Trainer:
 
             # ── 前向传播 ──
             with torch.autocast(device_type="cuda", enabled=pag_cfg.mixed_precision):
-                data = self.model(data, is_train=True)
+                data = self.model(data, is_train=True, global_step=self.total_steps)
 
                 # ── 渲染 ──
                 data = pag_pts2render(
@@ -513,6 +527,8 @@ class PAGSplat0307Trainer:
                     n_samples=pag_cfg.chamfer_samples,
                 )
                 loss = loss + pag_cfg.loss_chamfer * Lchamfer
+                if "wgs" in data and getattr(getattr(self.cfg, "wgs", {}), "version", "") == "learned":
+                    loss = loss + data["wgs"]["budget_loss_weighted_tensor"]
 
             # ── 反向传播 ──
             self.scaler.scale(loss).backward()
@@ -542,6 +558,16 @@ class PAGSplat0307Trainer:
                 "normal":  Lnormal.item(),
                 "chamfer": Lchamfer.item(),
             }
+            if "wgs" in data:
+                metrics.update({
+                    "wgs/child_count": data["wgs"].get("child_count", 0),
+                    "wgs/split_ratio_actual": data["wgs"].get("split_ratio_actual", 0.0),
+                    "wgs/p_split_mean": data["wgs"].get("p_split_mean", 0.0),
+                    "wgs/budget_loss": data["wgs"].get("budget_loss", 0.0),
+                    "wgs/budget_weight_effective": data["wgs"].get("budget_weight_effective", 0.0),
+                    "wgs/budget_loss_weighted": data["wgs"].get("budget_loss_weighted", 0.0),
+                    "wgs/learned_gate": data["wgs"].get("learned_gate", 0.0),
+                })
             self.logger.push(metrics)
 
             if self.total_steps and self.total_steps % self.cfg.record.loss_freq == 0:
@@ -592,7 +618,7 @@ class PAGSplat0307Trainer:
         for idx in range(self.len_val):
             data = self.fetch_data("val")
             with torch.no_grad():
-                data = self.model(data, is_train=False)
+                data = self.model(data, is_train=False, global_step=self.total_steps)
                 data = pag_pts2render(
                     data, bg_color=bg,
                     min_opacity=self.cfg.pagsplat.min_opacity,
@@ -1003,6 +1029,42 @@ class PAGSplat0307Trainer:
         save("pts_merged.jpg", pts_m)
         save_cmp("cmp_pts.jpg", pts_l, pts_r, pts_m)
 
+        if "wgs" in data:
+            import matplotlib.cm as cm
+
+            wgs = data["wgs"]
+            split_prior = wgs["split_prior"][0, 0].detach().float().cpu().numpy()
+            split_prior_np = (cm.magma(split_prior)[:, :, :3] * 255).astype(np.uint8)
+            split_mask_np = self._mask_to_color(wgs["split_mask"].view(1, 1, H, W))
+            child_opacity_np = self._opacity_to_color(wgs["child_opacity"], H, W)
+            child_scale_np = self._depth_to_color(wgs["child_scale"][:, :1], label="ChildScale")
+            save("wgs_split_prior.jpg", split_prior_np)
+            save("wgs_split_mask.jpg", split_mask_np)
+            save("wgs_child_opacity.jpg", child_opacity_np)
+            save("wgs_child_scale.jpg", child_scale_np)
+            prior_component_panels = []
+            component_names = {
+                "feature": "DA3Feat",
+                "depth_gradient": "DepthGrad",
+                "reprojection": "ReprojResidual",
+            }
+            for key, label in component_names.items():
+                if "split_prior_components" not in wgs or key not in wgs["split_prior_components"]:
+                    continue
+                comp = wgs["split_prior_components"][key][0, 0].detach().float().cpu().numpy()
+                comp_np = (cm.magma(comp)[:, :, :3] * 255).astype(np.uint8)
+                save(f"wgs_prior_{key}.jpg", comp_np)
+                prior_component_panels.append(labeled(comp_np, label))
+            if prior_component_panels:
+                save_cmp("cmp_wgs_prior_components.jpg", *prior_component_panels)
+            save_cmp(
+                "cmp_wgs.jpg",
+                labeled(split_prior_np, "SplitPrior"),
+                labeled(split_mask_np, "SplitMask"),
+                labeled(child_opacity_np, "ChildOpacity"),
+                labeled(child_scale_np, "ChildScale"),
+            )
+
         # 根目录保留一张简单对比图（供快速浏览）
         cv2.imwrite(
             os.path.join(self.cfg.record.show_path, f"{step:06d}.jpg"),
@@ -1089,4 +1151,3 @@ class PAGSplat0307Trainer:
         # 同时更新 latest.pth（方便 --auto_resume 直接找到最新断点）
         latest = save_path.parent / "latest.pth"
         torch.save(payload, latest)
-

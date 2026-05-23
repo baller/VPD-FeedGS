@@ -43,7 +43,43 @@ def test_topk_split_mask_matches_budget():
     assert not mask[0, 0]
 
 
+def test_budget_scheduler_warms_up_and_scales_loss():
+    from saw_splat.wgs.split_head import BudgetLossScheduler
+
+    scheduler = BudgetLossScheduler(
+        target_weight=0.2,
+        warmup_steps=10,
+        ramp_steps=20,
+    )
+
+    assert scheduler.weight_at(0) == 0.0
+    assert 0.0 < scheduler.weight_at(15) < 0.2
+    assert scheduler.weight_at(30) == 0.2
+    assert torch.isfinite(scheduler.loss(torch.tensor(0.6), step=15))
+
+
+def test_soft_wgs_modulator_outputs_gamma_and_continuous_parent_updates():
+    from saw_splat.wgs.split_head import SoftWGSModulator
+
+    modulator = SoftWGSModulator(gamma_scale_strength=0.25, gamma_opacity_strength=0.20)
+    split_prior = torch.linspace(0.0, 1.0, steps=16).view(1, 1, 4, 4)
+    scale = torch.ones(1, 3, 4, 4)
+    opacity = torch.ones(1, 1, 4, 4) * 0.5
+
+    result = modulator(split_prior, scale, opacity)
+
+    assert result["gamma"].shape == (1, 1, 4, 4)
+    assert torch.all(result["gamma"] >= 0.0)
+    assert torch.all(result["gamma"] <= 1.0)
+    assert result["scale"].shape == scale.shape
+    assert result["opacity"].shape == opacity.shape
+    assert result["scale"][..., -1, -1].mean() < result["scale"][..., 0, 0].mean()
+    assert result["opacity"][..., -1, -1].mean() > result["opacity"][..., 0, 0].mean()
+
+
 if __name__ == "__main__":
     test_split_head_returns_probabilities_and_budget_loss()
     test_topk_split_mask_matches_budget()
+    test_budget_scheduler_warms_up_and_scales_loss()
+    test_soft_wgs_modulator_outputs_gamma_and_continuous_parent_updates()
     print("split head tests ok")

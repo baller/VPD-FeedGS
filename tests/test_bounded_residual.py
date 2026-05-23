@@ -44,7 +44,26 @@ def test_bounded_log_depth_residual_rejects_nonpositive_depth():
         raise AssertionError("expected nonpositive d_pseudo to be rejected")
 
 
+def test_bgl_delta_schedule_matches_warmup_and_tightening_plan():
+    from saw_splat.bgl.bounded_residual import BGLDeltaSchedule
+
+    schedule = BGLDeltaSchedule(
+        enable_step=5000,
+        end_step=15000,
+        start_delta=0.30,
+        end_delta=0.10,
+    )
+
+    assert schedule.value_at(0) == 0.0
+    assert schedule.value_at(4999) == 0.0
+    assert schedule.value_at(5000) == 0.30
+    assert schedule.value_at(10000) == 0.20
+    assert schedule.value_at(15000) == 0.10
+    assert schedule.value_at(25000) == 0.10
+
+
 if __name__ == "__main__":
     test_bounded_log_depth_residual_limits_ratio()
     test_bounded_log_depth_residual_rejects_nonpositive_depth()
+    test_bgl_delta_schedule_matches_warmup_and_tightening_plan()
     print("bounded residual tests ok")
