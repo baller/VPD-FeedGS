@@ -1,0 +1,166 @@
+name: saw_splat
+
+lr: 0.0002
+wdecay: 1e-5
+batch_size: 1
+num_steps: 500000
+stage1_ckpt: null
+restore_ckpt: experiments/saw_splat_0521/ckpt/iter40000.pth
+
+method:
+  name: saw_splat
+  use_sapd: true
+  use_bgl: true
+  use_wgs: true
+
+dataset:
+  source_id: [0, 1]
+  train_novel_id: [2, 3]
+  val_novel_id: [2, 3]
+  use_hr_img: false
+  use_depth_init: false
+  use_local_data: true
+  inverse_depth_init: 0.3
+  local_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data
+  train_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  val_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  bg_color: [0, 0, 0]
+  znear: 0.01
+  zfar: 100.0
+  trans: [0.0, 0.0, 0.0]
+  scale: 1.0
+  multi_train_roots:
+    - /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+  multi_val_roots:
+    - /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  multi_formats:
+    - legacy
+  target_hw: [1024, 1024]
+  train_boost: 5
+  val_boost: 1
+  min_cam_gap: 1
+  max_cam_gap: 2
+  legacy_novel_ids: [2, 3]
+
+model:
+  rgb_encoder_dims: [32, 48, 96]
+  encoder_dims: [32, 48, 96]
+  decoder_dims: [48, 64, 96]
+  parm_head_dim: 32
+
+pagsplat:
+  da3_checkpoint: /data/sifang/.cache/huggingface/hub/models--depth-anything--DA3-SMALL/snapshots/e08cab65ca0ec38e7826075418411ab90cab4da3
+  feat_channels: 256
+  feat_stride: 4
+  feat_layer: 8
+  mlp_hidden: 256
+  scale_max: 0.002
+  mixed_precision: false
+  loss_scale: 0.05
+  loss_chamfer: 0.50
+  chamfer_samples: 5000
+
+sapd:
+  min_matches: 64
+  min_inliers: 32
+  min_inlier_ratio: 0.20
+  ransac_iters: 128
+  affine_space: inverse_depth
+  inlier_thresh: 0.03
+  max_keypoints: 2048
+  match_resize: 1024
+  superpoint_detection_threshold: 0.0005
+  superpoint_nms_radius: 4
+  lightglue_filter_threshold: 0.1
+  lightglue_depth_confidence: 0.95
+  lightglue_width_confidence: 0.99
+
+bgl:
+  delta_max: 0.30
+  delta_schedule:
+    enable_step: 5000
+    end_step: 15000
+    start_delta: 0.30
+    end_delta: 0.10
+  use_prior_feature: true
+  depth_norm: log
+
+wgs:
+  enabled: true
+  version: deterministic
+  start_step: 20000
+  split_ratio: 0.15
+  max_children_per_parent: 1
+  feature_weight: 0.5
+  rgb_weight: 0.2
+  depth_weight: 0.0
+  reprojection_weight: 0.2
+  gamma_scale_strength: 0.25
+  gamma_opacity_strength: 0.20
+  child_uv_radius: 0.5
+  child_log_depth_delta: 0.05
+  child_opacity_scale: 0.5
+
+loss:
+  rgb_l1: 0.8
+  rgb_ssim: 0.2
+  delta_reg: 0.01
+  delta_smooth: 0.02
+  anchor_depth: 0.05
+  reprojection_depth: 0.02
+  scale_reg: 0.001
+  opacity_reg: 0.001
+  chamfer: 0.50
+  wgs_gamma: 0.001
+
+record:
+  loss_freq: 50
+  eval_freq: 500
+  save_iter: 10000
+  ckpt_path: null
+  show_path: null
+  logs_path: null
+  file_path: null
+
+staged_training:
+  enabled: true
+  run_tag: phase2_100k_gpu1
+  gpu_id: 1
+  conda_env: gps_plus_env
+  total_steps: 100000
+  stages:
+    - name: stage0_baseline
+      steps: 10000
+      method:
+        use_sapd: true
+        use_bgl: false
+        use_wgs: false
+      wgs_version: null
+    - name: stageA_sapd
+      steps: 15000
+      method:
+        use_sapd: true
+        use_bgl: false
+        use_wgs: false
+      wgs_version: null
+    - name: stageB_sapd_bgl
+      steps: 20000
+      method:
+        use_sapd: true
+        use_bgl: true
+        use_wgs: false
+      wgs_version: null
+    - name: stageC_deterministic_wgs
+      steps: 25000
+      method:
+        use_sapd: true
+        use_bgl: true
+        use_wgs: true
+      wgs_version: deterministic
+    - name: stageD_deterministic_wgs_refine
+      steps: 30000
+      method:
+        use_sapd: true
+        use_bgl: true
+        use_wgs: true
+      wgs_version: deterministic

@@ -154,6 +154,99 @@ def _tensor_to_heatmap(value: torch.Tensor, height: int, width: int, label: str 
     return _labeled(image, text)
 
 
+def _tensor_to_grid(value: torch.Tensor, height: int, width: int) -> np.ndarray:
+    if value.dim() == 4:
+        grid = value[0, 0].float().detach().cpu().numpy()
+    elif value.dim() == 3:
+        grid = value[0].float().detach().cpu().numpy()
+    else:
+        flat = value.float().detach().cpu().reshape(-1).numpy()
+        if flat.size == height * width:
+            grid = flat.reshape(height, width)
+        else:
+            side = int(np.sqrt(flat.size))
+            if side * side == flat.size:
+                grid = flat.reshape(side, side)
+            else:
+                grid = flat.reshape(1, -1)
+    return cv2.resize(grid, (width, height), interpolation=cv2.INTER_NEAREST)
+
+
+def _valid_density_map(data: dict, height: int, width: int) -> torch.Tensor:
+    density = torch.zeros(1, 1, height, width)
+    for key in ("lmain", "rmain"):
+        view = data.get(key, {})
+        valid = view.get("pts_valid")
+        if not isinstance(valid, torch.Tensor):
+            continue
+        values = valid[0].float().detach().cpu().reshape(-1)
+        if values.numel() == height * width:
+            density += values.view(1, 1, height, width)
+    return density
+
+
+def _split_density_map(wgs: dict, height: int, width: int) -> torch.Tensor:
+    split_mask = wgs.get("split_mask")
+    if isinstance(split_mask, torch.Tensor):
+        split_grid = _tensor_to_grid(split_mask.float(), height, width)
+    else:
+        gamma = wgs.get("gamma", wgs.get("p_split", wgs.get("split_prior")))
+        split_grid = _tensor_to_grid(gamma.float(), height, width) if isinstance(gamma, torch.Tensor) else np.zeros((height, width))
+    return torch.from_numpy(split_grid).float().view(1, 1, height, width)
+
+
+def _gaussian_density_map(data: dict, wgs: dict, height: int, width: int) -> torch.Tensor:
+    parent_density = _valid_density_map(data, height, width)
+    split_density = _split_density_map(wgs, height, width)
+    return parent_density + split_density
+
+
+def _as_xyz_points(value: Any, valid: torch.Tensor | None = None, max_points: int = 20000) -> np.ndarray:
+    if not isinstance(value, torch.Tensor) or value.numel() == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    xyz = value[0].detach().float().cpu()
+    if xyz.dim() != 2 or xyz.shape[-1] != 3:
+        return np.empty((0, 3), dtype=np.float32)
+    if isinstance(valid, torch.Tensor) and valid.numel() == xyz.shape[0]:
+        xyz = xyz[valid[0].detach().bool().cpu()] if valid.dim() == 2 else xyz[valid.detach().bool().cpu()]
+    xyz_np = xyz.numpy()
+    finite = np.isfinite(xyz_np).all(axis=1)
+    xyz_np = xyz_np[finite]
+    if xyz_np.shape[0] > max_points:
+        step = int(np.ceil(xyz_np.shape[0] / max_points))
+        xyz_np = xyz_np[::step]
+    return xyz_np.astype(np.float32, copy=False)
+
+
+def _pointcloud_xy_panel(data: dict, wgs: dict, height: int, width: int) -> np.ndarray:
+    groups = [
+        ("L parent", _as_xyz_points(data.get("lmain", {}).get("xyz"), data.get("lmain", {}).get("pts_valid")), (55, 140, 255)),
+        ("R parent", _as_xyz_points(data.get("rmain", {}).get("xyz"), data.get("rmain", {}).get("pts_valid")), (255, 155, 55)),
+        ("WGS child", _as_xyz_points(wgs.get("child_xyz"), wgs.get("child_valid")), (80, 235, 120)),
+    ]
+    points = [pts for _, pts, _ in groups if pts.size]
+    image = np.ones((height, width, 3), dtype=np.uint8) * 12
+    if not points:
+        return _labeled(image, "WGS point cloud: none")
+    all_pts = np.concatenate(points, axis=0)
+    xy = all_pts[:, :2]
+    lo = np.percentile(xy, 1, axis=0)
+    hi = np.percentile(xy, 99, axis=0)
+    span = np.maximum(hi - lo, 1e-6)
+    counts = []
+    for name, pts, color in groups:
+        if not pts.size:
+            counts.append(f"{name}=0")
+            continue
+        uv = (pts[:, :2] - lo) / span
+        px = np.clip((uv[:, 0] * (width - 1)).round().astype(np.int32), 0, width - 1)
+        py = np.clip(((1.0 - uv[:, 1]) * (height - 1)).round().astype(np.int32), 0, height - 1)
+        for x, y in zip(px, py):
+            cv2.circle(image, (int(x), int(y)), 1, color, thickness=-1, lineType=cv2.LINE_AA)
+        counts.append(f"{name}={pts.shape[0]}")
+    return _labeled(image, " | ".join(counts))
+
+
 def _fit_inlier_mask(sapd: dict, side: str, count: int, device) -> torch.Tensor:
     fit_key = "fit_l" if side == "l" else "fit_r"
     fit = sapd.get(fit_key)
@@ -393,7 +486,7 @@ def compose_eval_panels(data: dict, height: int, width: int) -> dict[str, np.nda
             _tensor_to_heatmap(wgs.get("split_prior", torch.zeros(1, 1, height, width)), height, width, "split_prior", "magma"),
             _tensor_to_heatmap(components.get("feature", torch.zeros(1, 1, height, width)), height, width, "DA3 wavelet", "magma"),
             _tensor_to_heatmap(components.get("rgb", torch.zeros(1, 1, height, width)), height, width, "RGB Haar", "magma"),
-            _tensor_to_heatmap(components.get("depth_gradient", torch.zeros(1, 1, height, width)), height, width, "log depth grad", "magma"),
+            _tensor_to_heatmap(components.get("depth_gradient", torch.zeros(1, 1, height, width)), height, width, "depth guide off", "magma"),
             _tensor_to_heatmap(components.get("reprojection", torch.zeros(1, 1, height, width)), height, width, "reprojection", "magma"),
             _tensor_to_heatmap(gamma, height, width, "gamma", "viridis"),
             height=height,
@@ -413,10 +506,32 @@ def compose_eval_panels(data: dict, height: int, width: int) -> dict[str, np.nda
             height=height,
             width=width,
         )
+        parent_density = _valid_density_map(data, height, width)
+        split_density = _split_density_map(wgs, height, width)
+        gaussian_density = _gaussian_density_map(data, wgs, height, width)
+        diag_wgs_density = _panel_row(
+            _tensor_to_heatmap(wgs.get("split_prior", torch.zeros(1, 1, height, width)), height, width, "wavelet split prior", "magma"),
+            _tensor_to_heatmap(wgs.get("p_split", wgs.get("split_prior", torch.zeros(1, 1, height, width))), height, width, "split probability", "magma"),
+            _labeled(_mask_vector_to_image(wgs.get("split_mask", torch.zeros(1, height * width)), height, width), "selected split mask"),
+            _tensor_to_heatmap(parent_density, height, width, "parent density", "viridis"),
+            _tensor_to_heatmap(split_density, height, width, "split density", "hot"),
+            _tensor_to_heatmap(gaussian_density, height, width, "gaussian density", "turbo"),
+            height=height,
+            width=width,
+        )
+        diag_wgs_pointcloud = _panel_row(
+            _pointcloud_xy_panel(data, wgs, height, width),
+            _tensor_to_heatmap(gaussian_density, height, width, "gaussian density", "turbo"),
+            _tensor_to_heatmap(split_density, height, width, "split density", "hot"),
+            height=height,
+            width=width,
+        )
     else:
         cmp_wgs = np.ones((height, width, 3), dtype=np.uint8) * 255
         diag_wgs_components = cmp_wgs
         diag_wgs_effect = cmp_wgs
+        diag_wgs_density = cmp_wgs
+        diag_wgs_pointcloud = cmp_wgs
 
     return {
         "overview": overview,
@@ -428,4 +543,6 @@ def compose_eval_panels(data: dict, height: int, width: int) -> dict[str, np.nda
         "diag_bgl_effect": diag_bgl_effect,
         "diag_wgs_components": diag_wgs_components,
         "diag_wgs_effect": diag_wgs_effect,
+        "diag_wgs_density": diag_wgs_density,
+        "diag_wgs_pointcloud": diag_wgs_pointcloud,
     }

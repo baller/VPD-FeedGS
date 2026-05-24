@@ -1,11 +1,11 @@
-name: vpd_feedgs
+name: saw_splat
 
 lr: 0.0002
 wdecay: 1e-5
 batch_size: 1
 num_steps: 500000
 stage1_ckpt: null
-restore_ckpt: experiments/vpd_feedgs_0521/ckpt/iter40000.pth
+restore_ckpt: null
 
 method:
   name: saw_splat
@@ -21,18 +21,18 @@ dataset:
   use_depth_init: false
   use_local_data: true
   inverse_depth_init: 0.3
-  local_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data
-  train_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/train
-  val_data_root: /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+  local_data_root: /data/sifang/GPS_plus_data/hias_sifang_processed
+  train_data_root: /data/sifang/GPS_plus_data/hias_sifang_processed/train
+  val_data_root: /data/sifang/GPS_plus_data/hias_sifang_processed/val
   bg_color: [0, 0, 0]
   znear: 0.01
   zfar: 100.0
   trans: [0.0, 0.0, 0.0]
   scale: 1.0
   multi_train_roots:
-    - /data/sifang/GPS_plus_data/hias_gps_plus_data/train
+    - /data/sifang/GPS_plus_data/hias_sifang_processed/train
   multi_val_roots:
-    - /data/sifang/GPS_plus_data/hias_gps_plus_data/val
+    - /data/sifang/GPS_plus_data/hias_sifang_processed/val
   multi_formats:
     - legacy
   target_hw: [1024, 1024]
@@ -49,7 +49,7 @@ model:
   parm_head_dim: 32
 
 pagsplat:
-  da3_checkpoint: /data/sifang/.cache/huggingface/hub/models--depth-anything--DA3-SMALL/snapshots/e08cab65ca0ec38e7826075418411ab90cab4da3
+  da3_checkpoint: /data/sifang/.cache/huggingface/hub/models--depth-anything--DA3-LARGE/snapshots/c54c26b16ec04d218e8d584ecf4bce082a9fcc20/
   feat_channels: 256
   feat_stride: 4
   feat_layer: 8
@@ -87,13 +87,13 @@ bgl:
 
 wgs:
   enabled: true
-  version: soft
-  start_step: 20000
+  version: deterministic
+  start_step: 2000
   split_ratio: 0.15
   max_children_per_parent: 1
   feature_weight: 0.5
   rgb_weight: 0.2
-  depth_weight: 0.3
+  depth_weight: 0.0
   reprojection_weight: 0.2
   gamma_scale_strength: 0.25
   gamma_opacity_strength: 0.20
@@ -121,46 +121,3 @@ record:
   show_path: null
   logs_path: null
   file_path: null
-
-staged_training:
-  enabled: true
-  run_tag: phase2_100k_gpu1
-  gpu_id: 1
-  conda_env: gps_plus_env
-  total_steps: 100000
-  stages:
-    - name: stage0_baseline
-      steps: 10000
-      method:
-        use_sapd: true
-        use_bgl: false
-        use_wgs: false
-      wgs_version: null
-    - name: stageA_sapd
-      steps: 15000
-      method:
-        use_sapd: true
-        use_bgl: false
-        use_wgs: false
-      wgs_version: null
-    - name: stageB_sapd_bgl
-      steps: 20000
-      method:
-        use_sapd: true
-        use_bgl: true
-        use_wgs: false
-      wgs_version: null
-    - name: stageC_soft_wgs
-      steps: 25000
-      method:
-        use_sapd: true
-        use_bgl: true
-        use_wgs: true
-      wgs_version: soft
-    - name: stageD_soft_wgs_refine
-      steps: 30000
-      method:
-        use_sapd: true
-        use_bgl: true
-        use_wgs: true
-      wgs_version: soft

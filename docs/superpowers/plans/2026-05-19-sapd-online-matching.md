@@ -74,7 +74,7 @@ Expected: PASS.
 **Files:**
 - Modify: `src/saw_splat/sapd/pipeline.py`
 - Modify: `src/train.py`
-- Modify: `src/vpd_feedgs/model.py`
+- Modify: `src/saw_splat/model.py`
 
 - [ ] **Step 1: Call online matcher every forward pass**
 - [ ] **Step 2: Preserve triangulation and affine calibration**
@@ -85,7 +85,7 @@ Expected: PASS.
 ### Task 4: Update visual validation and config
 
 **Files:**
-- Modify: `config/vpd_feedgs.yaml`
+- Modify: `config/saw_splat.yaml`
 - Modify: `scripts/validate_module_07_sapd_pipeline_real.py`
 - Modify: `scripts/validate_module_08_bgl_real.py`
 - Modify: `scripts/validate_module_09_bgl_head_real.py`

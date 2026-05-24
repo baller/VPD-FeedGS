@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from vpd_feedgs.loss_utils import l1_loss, ssim
+from saw_splat.loss_utils import l1_loss, ssim
 
 
 def photometric_loss(

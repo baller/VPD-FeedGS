@@ -12,7 +12,7 @@ if str(SRC) not in sys.path:
 
 def test_photometric_loss_returns_weighted_components():
     from saw_splat.losses.photometric import photometric_loss
-    from vpd_feedgs.loss_utils import l1_loss, ssim
+    from saw_splat.loss_utils import l1_loss, ssim
 
     render = torch.zeros(1, 3, 16, 16)
     target = torch.ones(1, 3, 16, 16) * 0.25
@@ -147,7 +147,7 @@ def test_compute_total_loss_aggregates_expected_metrics():
 
 
 def test_trainer_builds_anchor_and_reprojection_loss_inputs_from_sapd_data():
-    from train import VPDFeedGSTrainer
+    from train import SAWSplatProjectTrainer
 
     depth_l = torch.ones(1, 1, 4, 4) * 2.0
     depth_r = torch.ones(1, 1, 4, 4) * 3.0
@@ -168,8 +168,8 @@ def test_trainer_builds_anchor_and_reprojection_loss_inputs_from_sapd_data():
         },
     }
 
-    anchor_depth = VPDFeedGSTrainer._anchor_depth_from_sapd(data)
-    reprojection_depth = VPDFeedGSTrainer._reprojection_depth_from_data(data)
+    anchor_depth = SAWSplatProjectTrainer._anchor_depth_from_sapd(data)
+    reprojection_depth = SAWSplatProjectTrainer._reprojection_depth_from_data(data)
 
     assert anchor_depth is not None
     assert torch.allclose(anchor_depth[0], depth_l)

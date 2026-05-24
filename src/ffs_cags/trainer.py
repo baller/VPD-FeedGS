@@ -14,9 +14,9 @@ from tqdm import tqdm
 
 from pag_splat_0307.dataset import StereoHumanDataset
 from pag_splat_0307.render import move_data_to_cuda
-from vpd_feedgs.image_utils import psnr
-from vpd_feedgs.loss_utils import l1_loss, ssim
-from vpd_feedgs.train_recorder import Logger
+from saw_splat.image_utils import psnr
+from saw_splat.loss_utils import l1_loss, ssim
+from saw_splat.train_recorder import Logger
 
 from .model import build_ffs_cags
 from .render import pts2render_cags

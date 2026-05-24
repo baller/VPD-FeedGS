@@ -20,8 +20,8 @@ if str(SRC_ROOT) not in sys.path:
 
 from pag_splat_0307.dataset import StereoHumanDataset
 from pag_splat_0307.model import build_pag_splat as build_pag0307_splat
-from vpd_feedgs.config import load_config
-from vpd_feedgs.inference_utils import expand_views_for_loop, interpolation_segment
+from saw_splat.config import load_config
+from saw_splat.inference_utils import expand_views_for_loop, interpolation_segment
 
 
 def get_iter_label(ckpt_path: str) -> str:
@@ -50,7 +50,7 @@ def pingpong_index(frame_idx: int, num_views: int) -> int:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="VPD-FeedGS / PAG-Splat interpolation renderer")
+    parser = argparse.ArgumentParser(description="SAW-Splat / PAG-Splat interpolation renderer")
     parser.add_argument("-i", "--input", type=str, required=True, help="sequence name, e.g. s1a6")
     parser.add_argument("--ckpt", type=str, default=None, help="checkpoint path")
     parser.add_argument("--config", type=str, default="config/pag_splat_0307.yaml", help="yaml config path")
@@ -130,8 +130,8 @@ def _min_opacity_from_cfg(cfg) -> float:
 
 def _model_family_from_cfg(cfg) -> str:
     method_name = str(_cfg_get(_cfg_get(cfg, "method", {}), "name", _cfg_get(cfg, "name", "")))
-    if method_name in {"saw_splat", "vpd_feedgs"} or str(_cfg_get(cfg, "name", "")) == "vpd_feedgs":
-        return "vpd_feedgs"
+    if method_name in {"saw_splat"} or str(_cfg_get(cfg, "name", "")) == "saw_splat":
+        return "saw_splat"
     return "pag_splat_0307"
 
 
@@ -181,8 +181,8 @@ def _pag_model_kwargs_from_cfg(cfg) -> dict:
     }
 
 
-def _vpd_model_kwargs_from_cfg(cfg, device: str = "cuda") -> dict:
-    from vpd_feedgs.inference_utils import bgl_delta_max_from_cfg, build_sapd_pipeline_from_cfg
+def _saw_model_kwargs_from_cfg(cfg, device: str = "cuda") -> dict:
+    from saw_splat.inference_utils import bgl_delta_max_from_cfg, build_sapd_pipeline_from_cfg
 
     pag_cfg = cfg.pagsplat
     model_cfg = _cfg_get(cfg, "model", {})
@@ -216,13 +216,13 @@ def _vpd_model_kwargs_from_cfg(cfg, device: str = "cuda") -> dict:
 
 
 def _build_model(cfg):
-    if _model_family_from_cfg(cfg) == "vpd_feedgs":
-        from vpd_feedgs.inference_utils import apply_inference_schedules
-        from vpd_feedgs.model import build_pag_splat as build_vpd_splat
+    if _model_family_from_cfg(cfg) == "saw_splat":
+        from saw_splat.inference_utils import apply_inference_schedules
+        from saw_splat.model import build_pag_splat as build_saw_splat_core
 
-        model_kwargs = _vpd_model_kwargs_from_cfg(cfg, device="cuda")
+        model_kwargs = _saw_model_kwargs_from_cfg(cfg, device="cuda")
         sapd = model_kwargs.pop("sapd_pipeline")
-        model = build_vpd_splat(
+        model = build_saw_splat_core(
             da3_checkpoint=model_kwargs["da3_checkpoint"],
             feat_channels=model_kwargs["feat_channels"],
             feat_stride=model_kwargs["feat_stride"],
@@ -292,8 +292,8 @@ def _build_model(cfg):
 
 
 def _render_model_output(cfg, data: dict) -> dict:
-    if _model_family_from_cfg(cfg) == "vpd_feedgs":
-        from vpd_feedgs.rendering import pts2render
+    if _model_family_from_cfg(cfg) == "saw_splat":
+        from saw_splat.rendering import pts2render
 
         return pts2render(data, bg_color=cfg.dataset.bg_color)
     from pag_splat_0307.render import pag_pts2render
@@ -310,7 +310,7 @@ def make_video(show_path: str) -> None:
 
 
 def render_interpolation(cfg, model, views: list[int], frames: int, start: int) -> None:
-    from vpd_feedgs.inference_utils import apply_inference_schedules, interpolate_novel_camera
+    from saw_splat.inference_utils import apply_inference_schedules, interpolate_novel_camera
 
     dataset = StereoHumanDataset(cfg.dataset, phase=cfg.seq_name)
     if len(dataset.sample_list) == 0:

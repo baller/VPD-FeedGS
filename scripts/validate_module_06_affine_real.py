@@ -19,8 +19,8 @@ if str(ROOT) not in sys.path:
 from data.datasets import build_pag_dataset
 from saw_splat.sapd.affine_calibration import robust_affine_depth_calibration
 from saw_splat.sapd.triangulation import triangulate_matches
-from vpd_feedgs.config import load_config
-from vpd_feedgs.model import build_pag_splat
+from saw_splat.config import load_config
+from saw_splat.model import build_pag_splat
 
 
 def to_rgb_uint8(img: torch.Tensor) -> np.ndarray:
@@ -64,7 +64,7 @@ def load_da3_model(cfg, da3_checkpoint: str):
 @torch.no_grad()
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/vpd_feedgs.yaml")
+    parser.add_argument("--config", default="config/saw_splat.yaml")
     parser.add_argument(
         "--da3_checkpoint",
         default="/data/sifang/.cache/huggingface/hub/models--depth-anything--DA3-SMALL/snapshots/e08cab65ca0ec38e7826075418411ab90cab4da3",

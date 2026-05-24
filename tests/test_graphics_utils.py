@@ -12,7 +12,7 @@ if str(SRC) not in sys.path:
 
 
 def test_get_projection_matrix_accepts_numpy_intrinsics():
-    from vpd_feedgs.graphics_utils import getProjectionMatrix
+    from saw_splat.graphics_utils import getProjectionMatrix
 
     K = np.array([[1000.0, 0.0, 512.0], [0.0, 1000.0, 512.0], [0.0, 0.0, 1.0]], dtype=np.float32)
     P = getProjectionMatrix(0.1, 100.0, 1.0, 1.0, K, 1024, 1024)

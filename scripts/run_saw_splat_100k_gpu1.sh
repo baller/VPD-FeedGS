@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-CONFIG_PATH="${CONFIG_PATH:-config/vpd_feedgs.yaml}"
+CONFIG_PATH="${CONFIG_PATH:-config/saw_splat.yaml}"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)
 cd "${ROOT_DIR}"

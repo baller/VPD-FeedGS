@@ -18,8 +18,8 @@ if str(ROOT) not in sys.path:
 
 from data.datasets import build_pag_dataset
 from saw_splat.sapd.pipeline import SAPDPipeline
-from vpd_feedgs.config import load_config
-from vpd_feedgs.model import build_pag_splat
+from saw_splat.config import load_config
+from saw_splat.model import build_pag_splat
 
 
 def to_rgb_uint8(img: torch.Tensor) -> np.ndarray:
@@ -65,7 +65,7 @@ def move_data_to_cuda(data: dict) -> dict:
 @torch.no_grad()
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/vpd_feedgs.yaml")
+    parser.add_argument("--config", default="config/saw_splat.yaml")
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--output", default="insights/artifacts/module_08_real_validation")
     parser.add_argument(

@@ -1,4 +1,4 @@
-# VPD-FeedGS
+# SAW-Splat
 
 Clean extraction of the current simplified feed-forward Gaussian training path from
 `GPS_plus`.
@@ -24,7 +24,7 @@ prototype.
 config/                 default training config
 data/                   dataset loaders
 src/train.py            training entrypoint
-src/vpd_feedgs/         method implementation
+src/saw_splat/         method implementation
 src/third_party/        copied renderer and gaussian-splatting sources
 tests/smoke_test.py     import/config smoke test
 ```
@@ -32,7 +32,7 @@ tests/smoke_test.py     import/config smoke test
 ## Run
 
 ```bash
-python src/train.py --config config/vpd_feedgs.yaml
+python src/train.py --config config/saw_splat.yaml
 ```
 
 Depth Anything 3 must be importable as `depth_anything_3`, and the Gaussian

@@ -1,4 +1,4 @@
-"""Dataset loaders for VPD-FeedGS."""
+"""Dataset loaders for SAW-Splat."""
 
 from .datasets import PAGLegacyDataset, PAGMiniSceneDataset, build_pag_dataset
 

@@ -11,14 +11,14 @@ if str(ROOT) not in sys.path:
 
 
 def test_config_and_core_imports():
-    from vpd_feedgs.config import load_config
-    from vpd_feedgs.model import PAGSplat, build_pag_splat
-    from vpd_feedgs.rendering import pts2render
+    from saw_splat.config import load_config
+    from saw_splat.model import PAGSplat, build_pag_splat
+    from saw_splat.rendering import pts2render
     from saw_splat.config import resolve_method_flags
     from data.datasets import build_pag_dataset
 
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
-    assert cfg.name == "vpd_feedgs"
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
+    assert cfg.name == "saw_splat"
     assert cfg.pagsplat.feat_channels == 256
     assert cfg.dataset.target_hw == [1024, 1024]
     assert cfg.method.name == "saw_splat"
@@ -29,7 +29,7 @@ def test_config_and_core_imports():
     assert cfg.sapd.affine_space == "inverse_depth"
     assert cfg.bgl.delta_schedule.enable_step == 5000
     assert cfg.bgl.delta_schedule.end_delta == 0.10
-    assert cfg.wgs.version == "soft"
+    assert cfg.wgs.version == "deterministic"
     assert cfg.wgs.split_ratio == 0.15
     assert cfg.loss.chamfer == 0.50
     flags = resolve_method_flags(cfg)

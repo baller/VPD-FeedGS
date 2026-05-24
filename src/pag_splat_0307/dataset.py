@@ -8,7 +8,7 @@ from PIL import Image
 import cv2
 import torch
 import torch.nn.functional as F
-from vpd_feedgs.graphics_utils import getWorld2View2, getProjectionMatrix, focal2fov
+from saw_splat.graphics_utils import getWorld2View2, getProjectionMatrix, focal2fov
 from pathlib import Path
 import logging
 import json

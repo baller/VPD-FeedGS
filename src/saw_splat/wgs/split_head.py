@@ -25,8 +25,10 @@ class SplitHead(nn.Module):
         split_prior: torch.Tensor,
         opacity: torch.Tensor,
         scale: torch.Tensor,
-        depth_grad: torch.Tensor,
+        depth_grad: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if depth_grad is None:
+            depth_grad = torch.zeros_like(split_prior)
         tensors = [parent_feat, split_prior, opacity, scale, depth_grad]
         height, width = split_prior.shape[-2:]
         aligned = [

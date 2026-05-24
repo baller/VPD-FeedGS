@@ -25,12 +25,12 @@ from saw_splat.bgl.bounded_residual import BGLDeltaSchedule
 from saw_splat.losses import anchor_chamfer_distance_loss, compute_total_loss
 from saw_splat.sapd.pipeline import SAPDPipeline
 from saw_splat.utils.visualization import compose_eval_panels
-from vpd_feedgs.config import load_config
-from vpd_feedgs.image_utils import psnr
-from vpd_feedgs.loss_utils import ssim
-from vpd_feedgs.model import build_pag_splat
-from vpd_feedgs.rendering import pts2render
-from vpd_feedgs.train_recorder import Logger, file_backup
+from saw_splat.config import load_config
+from saw_splat.image_utils import psnr
+from saw_splat.loss_utils import ssim
+from saw_splat.model import build_pag_splat
+from saw_splat.rendering import pts2render
+from saw_splat.train_recorder import Logger, file_backup
 
 
 def move_data_to_cuda(data: dict) -> dict:
@@ -47,7 +47,7 @@ def move_data_to_cuda(data: dict) -> dict:
     return data
 
 
-class VPDFeedGSTrainer:
+class SAWSplatProjectTrainer:
     def __init__(self, cfg):
         self.cfg = cfg
         pag_cfg = cfg.pagsplat
@@ -769,8 +769,8 @@ class VPDFeedGSTrainer:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="VPD-FeedGS training")
-    parser.add_argument("--config", default="config/vpd_feedgs.yaml")
+    parser = argparse.ArgumentParser(description="SAW-Splat training")
+    parser.add_argument("--config", default="config/saw_splat.yaml")
     parser.add_argument("--restore_ckpt", default=None)
     parser.add_argument("--exp_name", default=None)
     parser.add_argument("--da3_checkpoint", default=None)
@@ -778,7 +778,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use_sapd", action="store_true", help="Enable SAPD pseudo-depth path.")
     parser.add_argument("--use_bgl", action="store_true", help="Enable bounded Gaussian lifting residual.")
     parser.add_argument("--use_wgs", action="store_true", help="Enable WGS parent+child Gaussian path.")
-    parser.add_argument("--wgs_version", default=None, choices=["deterministic", "learned", "soft"])
+    parser.add_argument("--wgs_version", default=None, choices=["deterministic", "learned"])
     return parser.parse_args()
 
 
@@ -855,7 +855,7 @@ def main() -> None:
 
         trainer = PAGSplat0307Trainer(cfg)
     else:
-        trainer = VPDFeedGSTrainer(cfg)
+        trainer = SAWSplatProjectTrainer(cfg)
     trainer.train()
 
 

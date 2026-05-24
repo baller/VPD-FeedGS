@@ -19,8 +19,8 @@ if str(ROOT) not in sys.path:
 from data.datasets import build_pag_dataset
 from saw_splat.sapd.pipeline import SAPDPipeline
 from saw_splat.utils.visualization import compose_eval_panels
-from vpd_feedgs.config import load_config
-from vpd_feedgs.model import build_pag_splat
+from saw_splat.config import load_config
+from saw_splat.model import build_pag_splat
 
 
 def move_data_to_cuda(data: dict) -> dict:
@@ -45,7 +45,7 @@ def move_data_to_cuda(data: dict) -> dict:
 @torch.no_grad()
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/vpd_feedgs.yaml")
+    parser.add_argument("--config", default="config/saw_splat.yaml")
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--output", default="insights/artifacts/module_16_training_stages")
     parser.add_argument("--wgs_version", default="deterministic", choices=["deterministic", "learned"])

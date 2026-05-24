@@ -19,11 +19,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from data.datasets import build_pag_dataset
-from vpd_feedgs.config import load_config
-from vpd_feedgs.image_utils import psnr
-from vpd_feedgs.loss_utils import ssim
-from vpd_feedgs.model import build_pag_splat
-from vpd_feedgs.rendering import pts2render
+from saw_splat.config import load_config
+from saw_splat.image_utils import psnr
+from saw_splat.loss_utils import ssim
+from saw_splat.model import build_pag_splat
+from saw_splat.rendering import pts2render
 
 
 def move_data_to_cuda(data: dict) -> dict:
@@ -107,7 +107,7 @@ def make_overview(sample: dict, data: dict) -> np.ndarray:
 @torch.no_grad()
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/vpd_feedgs.yaml")
+    parser.add_argument("--config", default="config/saw_splat.yaml")
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--output", default="insights/artifacts/stage_0_baseline_regression")
     parser.add_argument(

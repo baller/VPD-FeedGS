@@ -75,14 +75,24 @@ def _make_data():
         },
         "wgs": {
             "split_prior": torch.ones(1, 1, 8, 8) * 0.6,
+            "p_split": torch.linspace(0.0, 1.0, steps=64).view(1, 1, 8, 8),
+            "split_mask": (torch.arange(64).view(1, 64) % 5 == 0),
             "gamma": torch.linspace(0.0, 1.0, steps=64).view(1, 1, 8, 8),
             "child_opacity": torch.ones(1, 1, 8, 8) * 0.2,
             "child_scale": torch.ones(1, 3, 8, 8) * 0.005,
+            "child_xyz": torch.stack(
+                [
+                    torch.linspace(-0.2, 0.2, steps=16),
+                    torch.linspace(0.1, 0.3, steps=16),
+                    torch.ones(16),
+                ],
+                dim=-1,
+            ).view(1, 16, 3),
             "reprojection_residual": torch.ones(1, 1, 8, 8) * 0.1,
             "split_components": {
                 "feature": torch.ones(1, 1, 8, 8) * 0.2,
                 "rgb": torch.ones(1, 1, 8, 8) * 0.3,
-                "depth_gradient": torch.ones(1, 1, 8, 8) * 0.4,
+                "depth_gradient": torch.zeros(1, 1, 8, 8),
                 "reprojection": torch.ones(1, 1, 8, 8) * 0.5,
             },
         },
@@ -107,6 +117,8 @@ def test_compose_eval_panels_returns_expected_keys():
     assert "diag_bgl_effect" in panels
     assert "diag_wgs_components" in panels
     assert "diag_wgs_effect" in panels
+    assert "diag_wgs_density" in panels
+    assert "diag_wgs_pointcloud" in panels
     for image in panels.values():
         assert isinstance(image, np.ndarray)
         assert image.ndim == 3

@@ -13,7 +13,7 @@ import torch
 from scipy.spatial.transform import Rotation as Rot
 from scipy.spatial.transform import Slerp
 
-from vpd_feedgs.graphics_utils import focal2fov, getProjectionMatrix, getWorld2View2
+from saw_splat.graphics_utils import focal2fov, getProjectionMatrix, getWorld2View2
 
 
 def expand_views_for_loop(views: list[int], loop: bool = False) -> list[int]:

@@ -36,7 +36,7 @@ import torch
 from PIL import Image
 from torch.utils.data import ConcatDataset, Dataset
 
-from vpd_feedgs.graphics_utils import (
+from saw_splat.graphics_utils import (
     focal2fov,
     getProjectionMatrix,
     getWorld2View2,

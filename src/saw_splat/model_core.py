@@ -16,8 +16,8 @@ from typing import Dict
 import torch
 import torch.nn as nn
 
-from vpd_feedgs.feature_extractor import UnetExtractor
-from vpd_feedgs.gs_regressor import GSRegresser
+from saw_splat.feature_extractor import UnetExtractor
+from saw_splat.gs_regressor import GSRegresser
 from saw_splat.bgl import BGLGaussianLifting
 from saw_splat.render import concat_children, pack_parent_gaussians
 from saw_splat.sapd.pipeline import SAPDPipeline
@@ -423,16 +423,22 @@ class PAGSplat(nn.Module):
                         flat_scale[batch_idx, :, selected] = child_scale[batch_idx, valid_child].transpose(0, 1)
             data["wgs"] = {
                 "split_prior": split_prior,
+                "split_components": split_components,
                 "p_split": p_split,
                 "split_mask": split_mask,
                 "child_opacity": child_opacity_map,
                 "child_scale": child_scale_map,
+                "child_xyz": child_pack["xyz"],
+                "child_rgb": child_pack["rgb"],
+                "child_valid": child_pack["child_mask"],
+                "child_parent_index": child_pack["parent_index"],
                 "child_count": int(child_pack["xyz"].shape[1]),
                 "split_ratio_actual": float(split_mask.float().mean().item()),
                 "parent_count": int(parent_pack["xyz"].shape[1]),
                 "version": self.wgs_version,
                 "budget_loss": float(budget_loss.detach().cpu()),
                 "p_split_mean": float(p_split.detach().mean().cpu()),
+                "reprojection_residual": reproj_l,
             }
             data["novel_view"]["gaussian_pack"] = concat_children(parent_pack, child_render_pack)
 

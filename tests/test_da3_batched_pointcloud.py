@@ -3,11 +3,14 @@ DA3 batch 推理 + SAPD 锚点匹配校准 → 深度与点云导出。
 
 从训练集随机取 1 组 stereo 样本：
   1. 左右图 batch 维拼接，单次 DA3 得相对深度 → da3/ 下 PLY + 深度
-  2. SuperPoint+LightGlue 匹配 + 三角化锚点 + 仿射标定 → sapd/ 下 PLY + 深度
+  2. Open3D Colored ICP（Park ICCV 2017）将右视点云配准到左视 →
+     da3/merged_before_registration.ply、da3/merged_after_registration.ply
+  3. SuperPoint+LightGlue 匹配 + 三角化锚点 + 仿射标定 → sapd/ 下 PLY + 深度
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import sys
@@ -35,17 +38,26 @@ from data.datasets import build_pag_dataset
 from pag_splat_0307.model import depth_to_pointcloud, resolve_da3_checkpoint
 from pag_splat_0307.prior_extractor import MonoPriorExtractor
 from saw_splat.sapd.pipeline import SAPDPipeline
-from vpd_feedgs.config import load_config
+from saw_splat.config import load_config
 
 
-def _da3_available() -> bool:
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
-    ckpt = resolve_da3_checkpoint(cfg.pagsplat.da3_checkpoint)
+DEFAULT_DA3_CHECKPOINT_SMALL = (
+    "/data/sifang/.cache/huggingface/hub/models--depth-anything--DA3-SMALL/"
+    "snapshots/e08cab65ca0ec38e7826075418411ab90cab4da3"
+)
+DEFAULT_DA3_CHECKPOINT_LARGE = "depth-anything/DA3-LARGE"
+
+
+def _da3_available(da3_checkpoint: str | None = None) -> bool:
+    ckpt = resolve_da3_checkpoint(
+        da3_checkpoint
+        or load_config(ROOT / "config" / "saw_splat.yaml").pagsplat.da3_checkpoint
+    )
     return ckpt is None or Path(ckpt).exists()
 
 
 def _train_data_available() -> bool:
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
     roots = getattr(cfg.dataset, "multi_train_roots", None) or [cfg.dataset.train_data_root]
     return any(Path(r).exists() for r in roots)
 
@@ -211,6 +223,216 @@ def _sapd_summary(sapd: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _require_open3d():
+    try:
+        import open3d as o3d
+    except ImportError as exc:
+        raise RuntimeError("需要 open3d，请执行: pip install open3d") from exc
+    return o3d
+
+
+def _o3d_registration_api(o3d):
+    """Open3D 0.9 ``o3d.registration`` 与 0.13+ ``pipelines.registration`` 兼容。"""
+    if hasattr(o3d, "pipelines") and hasattr(o3d.pipelines, "registration"):
+        return o3d.pipelines.registration
+    return o3d.registration
+
+
+def _subsample_xyz_rgb(
+    xyz: torch.Tensor,
+    rgb: torch.Tensor,
+    max_points: int,
+    seed: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n = int(xyz.shape[1])
+    if n <= max_points:
+        return xyz, rgb
+    rng = torch.Generator(device=xyz.device)
+    rng.manual_seed(seed)
+    idx = torch.randperm(n, generator=rng, device=xyz.device)[:max_points]
+    return xyz[:, idx], rgb[:, idx]
+
+
+def _torch_xyz_rgb_to_o3d(
+    o3d,
+    xyz: torch.Tensor,
+    rgb: torch.Tensor,
+    *,
+    max_points: int = 120_000,
+    seed: int = 0,
+) -> "o3d.geometry.PointCloud":
+    xyz_s, rgb_s = _subsample_xyz_rgb(xyz, rgb, max_points, seed)
+    pts = xyz_s[0].detach().float().cpu().numpy()
+    cols = rgb_s[0].detach().float().cpu().clamp(0.0, 1.0).numpy()
+    valid = np.isfinite(pts).all(axis=1)
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(pts[valid])
+    pcd.colors = o3d.utility.Vector3dVector(cols[valid])
+    return pcd
+
+
+def _scene_extent_scale(pcd) -> float:
+    bbox = pcd.get_axis_aligned_bounding_box()
+    extent = np.asarray(bbox.get_extent(), dtype=np.float64)
+    return float(max(np.linalg.norm(extent), 1e-3))
+
+
+def _estimate_normals_hybrid(o3d, pcd, radius: float) -> None:
+    pcd.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(radius=max(radius * 2.0, 1e-4), max_nn=30)
+    )
+
+
+def _colored_pointcloud_registration(
+    source_pcd,
+    target_pcd,
+    *,
+    scene_scale: float | None = None,
+    voxel_radii: tuple[float, float, float] | None = None,
+    max_iters: tuple[int, int, int] = (50, 30, 14),
+    use_point_to_plane_init: bool = True,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """
+    Open3D Colored ICP（多尺度体素下采样 + 彩色 ICP）。
+
+    参考: https://www.open3d.org/docs/0.9.0/tutorial/Advanced/colored_pointcloud_registration.html
+    source 配准到 target 坐标系，返回 4x4 变换矩阵 T（source' = T @ source）。
+    """
+    o3d = _require_open3d()
+    reg = _o3d_registration_api(o3d)
+    ref_scale = scene_scale or max(_scene_extent_scale(source_pcd), _scene_extent_scale(target_pcd))
+    unit = ref_scale / 2.0
+    if voxel_radii is None:
+        voxel_radii = (0.04 * unit, 0.02 * unit, 0.01 * unit)
+    p2plane_dist = 0.02 * unit
+
+    transform = np.eye(4, dtype=np.float64)
+    init_fitness = 0.0
+    init_rmse = 0.0
+    if use_point_to_plane_init:
+        src_init = source_pcd
+        tgt_init = target_pcd
+        _estimate_normals_hybrid(o3d, src_init, voxel_radii[0])
+        _estimate_normals_hybrid(o3d, tgt_init, voxel_radii[0])
+        init_result = reg.registration_icp(
+            src_init,
+            tgt_init,
+            p2plane_dist,
+            transform,
+            reg.TransformationEstimationPointToPlane(),
+        )
+        transform = np.asarray(init_result.transformation, dtype=np.float64)
+        init_fitness = float(init_result.fitness)
+        init_rmse = float(init_result.inlier_rmse)
+
+    scale_results: list[dict[str, float]] = []
+    for radius, n_iter in zip(voxel_radii, max_iters):
+        source_down = source_pcd.voxel_down_sample(float(radius))
+        target_down = target_pcd.voxel_down_sample(float(radius))
+        _estimate_normals_hybrid(o3d, source_down, radius)
+        _estimate_normals_hybrid(o3d, target_down, radius)
+        result = reg.registration_colored_icp(
+            source_down,
+            target_down,
+            float(radius),
+            transform,
+            reg.TransformationEstimationForColoredICP(),
+            reg.ICPConvergenceCriteria(
+                relative_fitness=1e-6,
+                relative_rmse=1e-6,
+                max_iteration=int(n_iter),
+            ),
+        )
+        transform = np.asarray(result.transformation, dtype=np.float64)
+        scale_results.append(
+            {
+                "voxel_radius": float(radius),
+                "max_iteration": int(n_iter),
+                "fitness": float(result.fitness),
+                "inlier_rmse": float(result.inlier_rmse),
+            }
+        )
+
+    meta = {
+        "scene_extent_scale": ref_scale,
+        "voxel_radii": [float(v) for v in voxel_radii],
+        "point_to_plane_init": {
+            "enabled": use_point_to_plane_init,
+            "max_correspondence_distance": float(p2plane_dist),
+            "fitness": init_fitness,
+            "inlier_rmse": init_rmse,
+        },
+        "colored_icp_scales": scale_results,
+        "final_fitness": scale_results[-1]["fitness"] if scale_results else init_fitness,
+        "final_inlier_rmse": scale_results[-1]["inlier_rmse"] if scale_results else init_rmse,
+    }
+    return transform, meta
+
+
+def _apply_rigid_transform_xyz(xyz: torch.Tensor, transform: np.ndarray) -> torch.Tensor:
+    """(1, N, 3) homogeneous rigid transform."""
+    pts = xyz[0].detach().float()
+    ones = torch.ones(pts.shape[0], 1, device=pts.device, dtype=pts.dtype)
+    homo = torch.cat([pts, ones], dim=1)
+    t = torch.as_tensor(transform, device=pts.device, dtype=pts.dtype)
+    out = (homo @ t.T)[:, :3]
+    return out.unsqueeze(0)
+
+
+def _export_colored_icp_registered_merges(
+    sub_dir: Path,
+    xyz_l: torch.Tensor,
+    xyz_r: torch.Tensor,
+    rgb_l: torch.Tensor,
+    rgb_r: torch.Tensor,
+    *,
+    max_points_per_view: int = 120_000,
+) -> dict[str, Any]:
+    """
+    导出 DA3 左右点云 Colored ICP 配准前后的合并 PLY。
+
+    - merged_before_registration.ply：右视未配准，直接 concat
+    - merged_after_registration.ply：右视经 T 变换后与左视合并
+    - right_registered.ply：仅配准后的右视
+    """
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    xyz_merged_before = torch.cat([xyz_l, xyz_r], dim=1)
+    rgb_merged_before = torch.cat([rgb_l, rgb_r], dim=1)
+    _save_point_cloud_ply(sub_dir / "merged_before_registration.ply", xyz_merged_before, rgb_merged_before)
+    _save_point_cloud_ply(sub_dir / "merged.ply", xyz_merged_before, rgb_merged_before)
+
+    o3d = _require_open3d()
+    source = _torch_xyz_rgb_to_o3d(o3d, xyz_r, rgb_r, max_points=max_points_per_view, seed=1)
+    target = _torch_xyz_rgb_to_o3d(o3d, xyz_l, rgb_l, max_points=max_points_per_view, seed=0)
+    transform, reg_meta = _colored_pointcloud_registration(source, target)
+
+    xyz_r_reg = _apply_rigid_transform_xyz(xyz_r, transform)
+    rgb_r_reg = rgb_r
+    _save_point_cloud_ply(sub_dir / "right_registered.ply", xyz_r_reg, rgb_r_reg)
+
+    xyz_merged_after = torch.cat([xyz_l, xyz_r_reg], dim=1)
+    rgb_merged_after = torch.cat([rgb_l, rgb_r_reg], dim=1)
+    _save_point_cloud_ply(sub_dir / "merged_after_registration.ply", xyz_merged_after, rgb_merged_after)
+
+    reg_meta["transform_4x4"] = transform.tolist()
+    reg_meta["registration"] = "open3d_colored_icp"
+    reg_meta["source_view"] = "right"
+    reg_meta["target_view"] = "left"
+    (sub_dir / "registration_colored_icp.json").write_text(
+        json.dumps(reg_meta, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return {
+        "files": [
+            "merged_before_registration.ply",
+            "merged_after_registration.ply",
+            "right_registered.ply",
+            "registration_colored_icp.json",
+        ],
+        **reg_meta,
+    }
+
+
 def _export_stereo_depth_pointclouds(
     tag: str,
     depth_l: torch.Tensor,
@@ -237,7 +459,7 @@ def _export_stereo_depth_pointclouds(
     _save_depth_artifacts(sub / "depth_l", depth_l)
     _save_depth_artifacts(sub / "depth_r", depth_r)
 
-    return {
+    stats: dict[str, Any] = {
         "subdir": tag,
         "num_points_l": int(xyz_l.shape[1]),
         "num_points_r": int(xyz_r.shape[1]),
@@ -253,6 +475,14 @@ def _export_stereo_depth_pointclouds(
             "depth_r.png",
         ],
     }
+    if tag == "da3":
+        try:
+            icp_stats = _export_colored_icp_registered_merges(sub, xyz_l, xyz_r, rgb_l, rgb_r)
+            stats["colored_icp"] = icp_stats
+            stats["files"].extend(icp_stats["files"])
+        except RuntimeError as exc:
+            stats["colored_icp"] = {"error": str(exc)}
+    return stats
 
 
 def _subsample_xyz(xyz: torch.Tensor, max_points: int, seed: int = 0) -> np.ndarray:
@@ -593,11 +823,14 @@ def predict_depth_batched_stereo(
     return depth_l, depth_r
 
 
-def _load_mono_prior_extractor(device: torch.device) -> MonoPriorExtractor:
+def _load_mono_prior_extractor(
+    device: torch.device,
+    da3_checkpoint: str | None = None,
+) -> MonoPriorExtractor:
     from depth_anything_3.api import DepthAnything3
 
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
-    ckpt = resolve_da3_checkpoint(cfg.pagsplat.da3_checkpoint)
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
+    ckpt = resolve_da3_checkpoint(da3_checkpoint or cfg.pagsplat.da3_checkpoint)
     da3_api = DepthAnything3.from_pretrained(ckpt)
     da3_api = da3_api.to(device).eval()
 
@@ -637,6 +870,7 @@ def run_da3_batched_stereo_pointcloud_export(
     *,
     seed: int = 42,
     index: int | None = None,
+    da3_checkpoint: str | None = None,
 ) -> Path:
     """
     用 hias_gps_plus_data 训练集样本跑 DA3 batch 推理并导出 PLY。
@@ -646,13 +880,14 @@ def run_da3_batched_stereo_pointcloud_export(
     """
     if not torch.cuda.is_available():
         raise RuntimeError("需要 CUDA")
-    if not _da3_available():
-        raise RuntimeError("DA3 checkpoint 不可用")
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
+    ckpt_resolved = resolve_da3_checkpoint(da3_checkpoint or cfg.pagsplat.da3_checkpoint)
+    if not _da3_available(da3_checkpoint):
+        raise RuntimeError(f"DA3 checkpoint 不可用: {da3_checkpoint or cfg.pagsplat.da3_checkpoint}")
     if not _train_data_available():
         raise RuntimeError("训练数据路径不存在")
 
     device = torch.device("cuda")
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
     dataset = build_pag_dataset(cfg.dataset, phase="train")
     if len(dataset) == 0:
         raise RuntimeError("训练集为空")
@@ -661,7 +896,7 @@ def run_da3_batched_stereo_pointcloud_export(
     pick = int(index) if index is not None else rng.randrange(len(dataset))
     sample = dataset[pick]
 
-    prior = _load_mono_prior_extractor(device)
+    prior = _load_mono_prior_extractor(device, da3_checkpoint=da3_checkpoint)
     prior.eval()
 
     lm = _view_to_device(sample["lmain"], device)
@@ -675,7 +910,8 @@ def run_da3_batched_stereo_pointcloud_export(
     depth_sapd_l = sapd_out["d_pseudo_l"]
     depth_sapd_r = sapd_out["d_pseudo_r"]
 
-    tag = f"{sample['name']}_idx{pick}"
+    model_tag = "da3large" if da3_checkpoint and "LARGE" in str(da3_checkpoint).upper() else "da3small"
+    tag = f"{sample['name']}_idx{pick}_{model_tag}"
     out_dir = (out_root or DEFAULT_ARTIFACT_ROOT) / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     for legacy in ("left.ply", "right.ply", "merged.ply"):
@@ -702,6 +938,8 @@ def run_da3_batched_stereo_pointcloud_export(
     )
 
     meta = {
+        "da3_checkpoint": str(ckpt_resolved or da3_checkpoint or cfg.pagsplat.da3_checkpoint),
+        "da3_model_tag": model_tag,
         "sample_name": sample["name"],
         "dataset_index": pick,
         "cam_id_l": int(sample["cam_id_l"]),
@@ -739,12 +977,45 @@ def test_da3_batched_stereo_pointclouds_saved(tmp_path: Path) -> None:
         assert (sub / "merged.ply").exists()
         assert (sub / "depth_l.pt").exists()
         assert (sub / "depth_r.pt").exists()
+    da3_sub = out_dir / "da3"
+    assert (da3_sub / "merged_before_registration.ply").exists()
+    assert (da3_sub / "merged_after_registration.ply").exists()
+    assert (da3_sub / "registration_colored_icp.json").exists()
     assert (out_dir / "meta.json").exists()
     meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
     assert meta["sapd"]["pipeline"]["source_l"] == "sparse_anchor"
     vis = out_dir / "vis"
     assert (vis / "00_overview.jpg").exists()
     assert (vis / "07_merge_bev_compare.jpg").exists()
+
+
+def test_colored_icp_recovers_known_rigid_shift(tmp_path: Path) -> None:
+    """Colored ICP 应能恢复已知平移（不依赖 DA3/CUDA）。"""
+    pytest.importorskip("open3d")
+    o3d = _require_open3d()
+
+    pts = np.random.default_rng(0).uniform(-0.5, 0.5, size=(2000, 3)).astype(np.float32)
+    cols = np.random.default_rng(1).uniform(0.0, 1.0, size=(2000, 3)).astype(np.float32)
+    shift = np.array([0.08, 0.0, 0.0], dtype=np.float32)
+
+    target = o3d.geometry.PointCloud()
+    target.points = o3d.utility.Vector3dVector(pts)
+    target.colors = o3d.utility.Vector3dVector(cols)
+
+    source = o3d.geometry.PointCloud()
+    source.points = o3d.utility.Vector3dVector(pts + shift)
+    source.colors = o3d.utility.Vector3dVector(cols)
+
+    transform, meta = _colored_pointcloud_registration(
+        source,
+        target,
+        scene_scale=1.0,
+        voxel_radii=(0.04, 0.02, 0.01),
+        max_iters=(20, 12, 8),
+    )
+    recovered_t = transform[:3, 3].astype(np.float32)
+    assert meta["final_fitness"] > 0.3
+    assert float(np.linalg.norm(recovered_t + shift)) < 0.03
 
 
 def test_forward_da3_accepts_arbitrary_batch_size() -> None:
@@ -767,5 +1038,70 @@ def test_forward_da3_accepts_arbitrary_batch_size() -> None:
     assert d3.shape == (3, 56, 70)
 
 
+def _collect_run_indices(
+    args: argparse.Namespace,
+    dataset_len: int,
+    rng: random.Random,
+) -> list[int | None]:
+    """Resolve which dataset indices to export (may include None = one random pick)."""
+    indices: list[int | None] = []
+    if args.indices:
+        for part in str(args.indices).split(","):
+            part = part.strip()
+            if part:
+                indices.append(int(part))
+    if args.index is not None:
+        if args.index not in indices:
+            indices.append(args.index)
+    if args.num_random:
+        pool = [i for i in range(dataset_len) if i not in indices]
+        rng.shuffle(pool)
+        for idx in pool[: args.num_random]:
+            indices.append(idx)
+    if not indices:
+        indices.append(None)
+    return indices
+
+
+def _build_cli() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="DA3 batch 立体点云 + SAPD + Colored ICP 导出")
+    parser.add_argument(
+        "--da3-checkpoint",
+        default=None,
+        help=f"DA3 权重路径或 HF id（默认 saw_splat.yaml SMALL；可设 {DEFAULT_DA3_CHECKPOINT_LARGE}）",
+    )
+    parser.add_argument("--index", type=int, default=None, help="训练集样本下标（默认随机）")
+    parser.add_argument(
+        "--indices",
+        default=None,
+        help="逗号分隔的多个训练集下标，例如 512,2048,8192",
+    )
+    parser.add_argument(
+        "--num-random",
+        type=int,
+        default=0,
+        help="在已有下标之外再随机抽取 N 个训练样本（使用 --seed）",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--out-root",
+        type=Path,
+        default=None,
+        help=f"输出根目录（默认 {DEFAULT_ARTIFACT_ROOT}）",
+    )
+    return parser
+
+
 if __name__ == "__main__":
-    run_da3_batched_stereo_pointcloud_export()
+    args = _build_cli().parse_args()
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
+    dataset = build_pag_dataset(cfg.dataset, phase="train")
+    rng = random.Random(args.seed)
+    run_list = _collect_run_indices(args, len(dataset), rng)
+    for pick in run_list:
+        run_da3_batched_stereo_pointcloud_export(
+            args.out_root,
+            seed=args.seed,
+            index=pick,
+            da3_checkpoint=args.da3_checkpoint,
+        )

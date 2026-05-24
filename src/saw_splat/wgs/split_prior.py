@@ -6,20 +6,27 @@ import torch.nn.functional as F
 from .wavelet import normalize_per_image, wavelet_energy
 
 
+def _feature_wavelet_energy(prior_feat: torch.Tensor, output_size: tuple[int, int]) -> torch.Tensor:
+    energy = wavelet_energy(prior_feat, output_size)
+    source_range = prior_feat.flatten(2).amax(dim=-1) - prior_feat.flatten(2).amin(dim=-1)
+    active = (source_range > 1e-8).any(dim=1).view(prior_feat.shape[0], 1, 1, 1)
+    return torch.where(active, energy, torch.zeros_like(energy))
+
+
 def dual_domain_split_prior(
     prior_feat: torch.Tensor,
     d_pseudo: torch.Tensor,
     feature_weight: float = 0.5,
     depth_weight: float = 0.5,
 ) -> torch.Tensor:
+    del depth_weight
     if d_pseudo.dim() == 3:
         d_pseudo = d_pseudo.unsqueeze(1)
     if d_pseudo.dim() != 4:
         raise ValueError(f"expected depth [B,1,H,W] or [B,H,W], got {tuple(d_pseudo.shape)}")
 
-    e_f = normalize_per_image(wavelet_energy(prior_feat, d_pseudo.shape[-2:]))
-    e_d = normalize_per_image(wavelet_energy(torch.log(d_pseudo.clamp_min(1e-4)), d_pseudo.shape[-2:]))
-    return normalize_per_image(feature_weight * e_f + depth_weight * e_d)
+    e_f = _feature_wavelet_energy(prior_feat, d_pseudo.shape[-2:])
+    return normalize_per_image(feature_weight * e_f)
 
 
 def fused_split_prior(
@@ -39,7 +46,7 @@ def fused_split_prior(
         raise ValueError(f"expected depth [B,1,H,W] or [B,H,W], got {tuple(d_pseudo.shape)}")
 
     size = d_pseudo.shape[-2:]
-    feature_energy = normalize_per_image(wavelet_energy(prior_feat, size))
+    feature_energy = _feature_wavelet_energy(prior_feat, size)
 
     if rgb is None:
         rgb_energy = torch.zeros_like(feature_energy)
@@ -48,15 +55,10 @@ def fused_split_prior(
             raise ValueError(f"expected rgb [B,3,H,W], got {tuple(rgb.shape)}")
         rgb_energy = normalize_per_image(wavelet_energy(rgb, size))
 
-    depth_log = torch.log(d_pseudo.clamp_min(1e-4))
-    depth_energy = normalize_per_image(wavelet_energy(depth_log, size))
-    depth_grad = torch.zeros_like(depth_energy)
-    depth_grad[:, :, 1:, :] += torch.abs(depth_log[:, :, 1:, :] - depth_log[:, :, :-1, :])
-    depth_grad[:, :, :, 1:] += torch.abs(depth_log[:, :, :, 1:] - depth_log[:, :, :, :-1])
-    depth_grad = normalize_per_image(depth_energy + depth_grad)
+    depth_grad = torch.zeros_like(feature_energy)
 
     if reproj_residual is None:
-        reproj_energy = torch.zeros_like(depth_energy)
+        reproj_energy = torch.zeros_like(feature_energy)
     else:
         if reproj_residual.dim() == 3:
             reproj_residual = reproj_residual.unsqueeze(1)

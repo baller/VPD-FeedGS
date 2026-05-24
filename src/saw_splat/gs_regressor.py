@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from vpd_feedgs.feature_extractor import ResidualBlock, UnetExtractor
+from saw_splat.feature_extractor import ResidualBlock, UnetExtractor
 
 
 class GSRegresser(nn.Module):

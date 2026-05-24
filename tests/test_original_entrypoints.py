@@ -70,12 +70,12 @@ def test_test_py_exposes_original_style_pag0307_cli():
     assert packed["camera_center"].shape == (1, 3)
 
 
-def test_test_py_accepts_vpd_feedgs_config_shape_and_exports_assets(tmp_path):
-    from vpd_feedgs.config import load_config
+def test_test_py_accepts_saw_splat_config_shape_and_exports_assets(tmp_path):
+    from saw_splat.config import load_config
 
     module = _load_script("test.py")
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
-    cfg.restore_ckpt = "experiments/vpd_feedgs_0521/ckpt/iter30000.pth"
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
+    cfg.restore_ckpt = "experiments/saw_splat_0521/ckpt/iter30000.pth"
     data = {
         "lmain": {
             "img": torch.zeros(1, 3, 2, 2),
@@ -100,11 +100,11 @@ def test_test_py_accepts_vpd_feedgs_config_shape_and_exports_assets(tmp_path):
     pack = module.build_final_gaussian_pack(data)
     module.save_eval_assets(data, tmp_path / "sample")
 
-    assert module.model_family_from_cfg(cfg) == "vpd_feedgs"
+    assert module.model_family_from_cfg(cfg) == "saw_splat"
     assert kwargs["enc_dims"] == list(cfg.model.encoder_dims)
     assert kwargs["rgb_encoder_dims"] == list(cfg.model.rgb_encoder_dims)
     assert kwargs["use_bgl"] is True
-    assert kwargs["wgs_version"] == "soft"
+    assert kwargs["wgs_version"] == "deterministic"
     assert pack["xyz"].shape[1] == 4
     assert (tmp_path / "sample_points.ply").exists()
     assert (tmp_path / "sample_gaussians.pt").exists()
@@ -130,7 +130,7 @@ def test_run_interpolation_py_exposes_camera_blending_helpers():
     assert args.input == "s1a6"
     assert module.parse_views("2,3") == [2, 3]
     assert [module.pingpong_index(i, 4) for i in range(6)] == [0, 1, 2, 3, 2, 1]
-    from vpd_feedgs.inference_utils import (
+    from saw_splat.inference_utils import (
         blend_extr_intr_slerp,
         camera_to_batched_cuda,
         expand_views_for_loop,
@@ -168,26 +168,26 @@ def test_run_interpolation_py_exposes_camera_blending_helpers():
     assert packed["camera_center"].shape == (1, 3)
 
 
-def test_run_interpolation_accepts_vpd_feedgs_config_shape():
-    from vpd_feedgs.config import load_config
+def test_run_interpolation_accepts_saw_splat_config_shape():
+    from saw_splat.config import load_config
 
     _stub_pag_render_imports()
     module = _load_script("run_interpolation.py")
-    cfg = load_config(ROOT / "config" / "vpd_feedgs.yaml")
+    cfg = load_config(ROOT / "config" / "saw_splat.yaml")
 
     kwargs = module._pag_model_kwargs_from_cfg(cfg)
-    vpd_kwargs = module._vpd_model_kwargs_from_cfg(cfg)
+    saw_kwargs = module._saw_model_kwargs_from_cfg(cfg)
 
-    assert module._model_family_from_cfg(cfg) == "vpd_feedgs"
+    assert module._model_family_from_cfg(cfg) == "saw_splat"
     assert kwargs["enc_dims"] == list(cfg.model.encoder_dims)
     assert kwargs["dec_dims"] == list(cfg.model.decoder_dims)
     assert kwargs["head_ch"] == cfg.model.parm_head_dim
     assert kwargs["wgs_version"] == cfg.wgs.version
     assert kwargs["wgs_depth_weight"] == cfg.wgs.depth_weight
-    assert vpd_kwargs["enc_dims"] == list(cfg.model.encoder_dims)
-    assert vpd_kwargs["rgb_encoder_dims"] == list(cfg.model.rgb_encoder_dims)
-    assert vpd_kwargs["use_bgl"] is True
-    assert vpd_kwargs["sapd_pipeline"] is not None
-    assert vpd_kwargs["use_wgs"] is True
-    assert vpd_kwargs["wgs_version"] == "soft"
+    assert saw_kwargs["enc_dims"] == list(cfg.model.encoder_dims)
+    assert saw_kwargs["rgb_encoder_dims"] == list(cfg.model.rgb_encoder_dims)
+    assert saw_kwargs["use_bgl"] is True
+    assert saw_kwargs["sapd_pipeline"] is not None
+    assert saw_kwargs["use_wgs"] is True
+    assert saw_kwargs["wgs_version"] == "deterministic"
     assert module._min_opacity_from_cfg(cfg) == 0.0

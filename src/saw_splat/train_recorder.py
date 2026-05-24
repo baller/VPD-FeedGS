@@ -70,7 +70,7 @@ def _copy_path(src: Path, dst: Path) -> None:
 
 
 def file_backup(exp_path, cfg, train_script):
-    """Snapshot the lightweight VPD-FeedGS training code for reproducibility."""
+    """Snapshot the SAW-Splat training code for reproducibility."""
     exp_dir = Path(exp_path)
     exp_dir.mkdir(exist_ok=True, parents=True)
 
@@ -79,11 +79,10 @@ def file_backup(exp_path, cfg, train_script):
 
     backup_items = [
         "src/train.py",
-        "src/vpd_feedgs",
+        "src/saw_splat",
         "src/pag_splat_0307",
         "src/ffs_cags",
         "src/da3_direct",
-        "src/saw_splat",
         "src/third_party/gaussian_renderer",
         "data",
         "config",
